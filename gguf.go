@@ -77,11 +77,12 @@ func (r ggufReader) skip(kind uint32, count int) error {
 }
 
 type tokenizerMetadata struct {
-	architecture, model, pre string
-	tokens, merges           []string
-	types                    []uint32
-	eos                      uint32
-	hasEOS                   bool
+	architecture, model, pre       string
+	tokens, merges                 []string
+	types                          []uint32
+	eos                            uint32
+	hasEOS                         bool
+	blocks, nextn, experts, shards uint32
 }
 
 func readTokenizerMetadata(path string) (tokenizerMetadata, error) {
@@ -142,6 +143,36 @@ func (m *tokenizerMetadata) read(r ggufReader, key string, kind uint32) error {
 		return err
 	}
 	switch key {
+	case "qwen4exp.block_count", "qwen4exp.nextn_predict_layers", "qwen4exp.expert_count", "split.count":
+		var value uint32
+		switch kind {
+		case 2: // uint16
+			var n uint16
+			if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
+				return err
+			}
+			value = uint32(n)
+		case 4:
+			var err error
+			value, err = readNumber[uint32](r)
+			if err != nil {
+				return err
+			}
+		default:
+			// Older or unusual GGUFs can still be served with explicit engine options.
+			return r.skip(kind, 1)
+		}
+		switch key {
+		case "qwen4exp.block_count":
+			m.blocks = value
+		case "qwen4exp.nextn_predict_layers":
+			m.nextn = value
+		case "qwen4exp.expert_count":
+			m.experts = value
+		case "split.count":
+			m.shards = value
+		}
+		return nil
 	case "tokenizer.ggml.eos_token_id":
 		if kind != 4 {
 			return errors.New("expected uint32")

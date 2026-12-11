@@ -26,9 +26,10 @@ const stopTimeout = 15 * time.Second
 const defaultProgressTimeout = 300 * time.Second
 
 type engineConfig struct {
-	Executable string   `json:"executable"`
-	Args       []string `json:"args"`
-	Dir        string   `json:"cwd,omitempty"`
+	Executable   string   `json:"executable"`
+	Args         []string `json:"args"`
+	Dir          string   `json:"cwd,omitempty"`
+	profileLease *os.File
 }
 
 type engine struct {
@@ -82,6 +83,9 @@ func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
 	}
 	cmd := exec.Command(cfg.Executable, args...)
 	cmd.Dir = cfg.Dir
+	if cfg.profileLease != nil {
+		cmd.ExtraFiles = []*os.File{cfg.profileLease}
+	}
 	stderr := &engineLog{}
 	cmd.Stderr = stderr
 	in, err := cmd.StdinPipe()

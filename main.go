@@ -19,6 +19,7 @@ import (
 )
 
 type config struct {
+	DataDir         string       `json:"data_dir,omitempty"`
 	Model           string       `json:"model_id"`
 	Listen          string       `json:"listen"`
 	Tokenizer       string       `json:"tokenizer_gguf,omitempty"`
@@ -55,6 +56,9 @@ func loadConfig(path string) (config, error) {
 	host, _, err := net.SplitHostPort(c.Listen)
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
 		return c, errors.New("listen must use a loopback IP, such as 127.0.0.1:8080")
+	}
+	if c.DataDir != "" && c.DataDir != "-" {
+		c.DataDir = resolve(filepath.Dir(path), c.DataDir)
 	}
 	c.Engine.Dir = resolve(filepath.Dir(path), c.Engine.Dir)
 	if strings.ContainsRune(c.Engine.Executable, os.PathSeparator) || strings.ContainsAny(c.Engine.Executable, "/\\") {
@@ -117,7 +121,12 @@ func run(path string, check bool) error {
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	startCtx, stop := context.WithTimeout(signals, time.Duration(c.StartTimeout)*time.Second)
-	e, err := startEngine(startCtx, c.Engine)
+	engineCfg, lease := prepareOptimization(c, m)
+	e, err := startEngine(startCtx, engineCfg)
+	if lease != nil {
+		// The engine inherits the lease and holds it until it exits.
+		_ = lease.Close()
+	}
 	stop()
 	if err != nil {
 		return err

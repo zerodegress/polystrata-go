@@ -36,3 +36,14 @@ POLYSTRATA_TEST_GGUF=/path/to/first-qwen4-shard.gguf go test -run TestQwen4GGUF 
 ```
 
 The default tests use a fake engine to exercise HTTP streaming and cancellation. The optional GGUF test checks token IDs and the rendered prompt against the Qwen4 reference vectors. This release serves one Qwen4 text model. Vision, tool calls, concurrent decoding, and LocalAI gRPC are outside this release's scope.
+
+## Optimization data
+
+On Linux and macOS, Qwen4 expert routing counts are collected by the engine and reused the next time the model loads. The server creates a per-model state directory under `v1/models/<fingerprint>/`. The key samples the model and its shards so that model aliases can share state. Sampling is a cache key and does not verify a model download.
+
+Set `"data_dir": "/data/polystrata-data"` to keep the state on a persistent volume. Relative paths in the config resolve against the config file. Relative environment paths resolve against the server’s working directory. With no explicit setting, the server uses `POLYSTRATA_DATA_DIR`, then `$LOCALAI_DATA_PATH/polystrata-data`, then `$XDG_STATE_HOME/polystrata-go` (default `~/.local/state/polystrata-go`). Set `data_dir` to `"-"` to disable automatic state management. For a future LocalAI deployment, the same state directory can live on its `/data` volume.
+
+On first use, a compatible `expert-profile.txt` next to the GGUF can seed the counts. With `--draft-head-q4` and compatible MTP options, the server can also import a `draft_vocab.bin`. With several models in one folder, name the companions `<GGUF-stem>.expert-profile.txt` and `<GGUF-stem>.draft_vocab.bin`, using the first shard's stem for a split model. Companion files are assumed to belong to the model they accompany. The checks cover expert coordinates and token ID ranges. Imported files are copied into state, so the model directory can be mounted read-only. Existing `draft-vocab.bin` companions also work.
+
+Explicit engine options take precedence. If the state directory is unavailable or held by another engine, the server starts without managed optimization data. An explicit `--expert-profile` path remains the caller's responsibility and should only have one writer.
+
