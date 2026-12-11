@@ -131,6 +131,80 @@ func TestManagedOptimizationQwen4Sidecars(t *testing.T) {
 	}
 }
 
+func TestGeneratedDraftPathWithSeparateEngineDirectory(t *testing.T) {
+	model := os.Getenv("POLYSTRATA_TEST_GGUF")
+	if model == "" {
+		t.Skip("set POLYSTRATA_TEST_GGUF to a supported Qwen4 GGUF")
+	}
+	m, err := readTokenizerMetadata(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokenizerFingerprint(m) != englishSeedTokenizer {
+		t.Skip("requires the tokenizer covered by the embedded English seed")
+	}
+
+	engineDir := t.TempDir()
+	// Use real tokenizer metadata with a small stand-in for the model file.
+	// No vocabulary sidecar is present, so the wrapper has to generate one.
+	m.shards = 0
+	model = filepath.Join(engineDir, "model.gguf")
+	if err := os.WriteFile(model, []byte("stand-in"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fake := filepath.Join(engineDir, "engine")
+	script := `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --draft-vocab-file ]; then
+        test -s "$2" || exit 2
+        echo 'READY 256 stop'
+        read -r line
+        test "$line" = QUIT
+        exit
+    fi
+    shift
+done
+exit 3
+`
+	if err := os.WriteFile(fake, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(cwd, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("POLYSTRATA_DATA_DIR", relative)
+	for _, name := range []string{"STRATA_QWEN4_DRAFT_HEAD2", "STRATA_QWEN4_DRAFT_VOCAB_FILE", "STRATA_POLY_DF2_VOCAB"} {
+		t.Setenv(name, "")
+	}
+
+	c := config{Tokenizer: model, Engine: engineConfig{
+		Executable: fake, Dir: engineDir,
+		Args: []string{"--model", model, "--window", "2", "--draft-head-q4"},
+	}}
+	cfg, lease := prepareOptimization(c, m)
+	if lease != nil {
+		defer lease.Close()
+	}
+	path := lastEngineValue(cfg.Args, "--draft-vocab-file")
+	want := filepath.Join(root, "v1", "tokenizers", englishSeedTokenizer, "draft-vocab-base-v1.bin")
+	if path != want {
+		t.Fatalf("engine vocabulary path %q, want %q", path, want)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e, err := startEngine(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.close()
+}
+
 func TestQualifiedDraftSidecarInSharedDirectory(t *testing.T) {
 	dir := t.TempDir()
 	model := filepath.Join(dir, "model.gguf")

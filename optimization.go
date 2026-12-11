@@ -244,6 +244,14 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 		if seedOptimization(model, target, int64(len(m.tokens))*4, validate, "draft_vocab.bin", draftName) {
 			cfg.Args = append(cfg.Args, "--draft-vocab-file", target)
 			log.Printf("using draft vocabulary at %s", target)
+		} else {
+			target, err := cachedDraftVocabulary(dir, tokenizerFingerprint(m), m)
+			if err != nil {
+				log.Printf("generate base draft vocabulary: %v", err)
+			} else if target != "" {
+				cfg.Args = append(cfg.Args, "--draft-vocab-file", target)
+				log.Printf("using generated base draft vocabulary at %s", target)
+			}
 		}
 	}
 	if !profile {
