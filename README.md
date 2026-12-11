@@ -24,6 +24,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 `GET /health` reports the engine's context size after it is ready. Chat completions support text messages, streaming with optional usage, token budgets, stop strings, and Qwen4's `reasoning_effort`. Thinking defaults to `off`. The server binds to loopback. One request generates at a time and up to 16 can wait. On disconnect the server sends `STOP` and waits for the engine's terminal event before reusing the process.
 
+The queue covers tokenization and generation. Full queues return HTTP 429. A prompt and its requested output must fit the engine context. Nonzero `frequency_penalty` and `presence_penalty` use a 64-token history window.
+
+`progress_timeout_seconds` defaults to 300 seconds (omitted or zero). Advancing prefill or a generated token resets the timer. On timeout the server sends `STOP` and allows 15 seconds for the engine to finish. A responsive engine can serve the next request. If it stays stuck, the service terminates the engine and exits so the supervisor can restart it. Pending responses receive HTTP 504 on inference timeout or 503 during shutdown. Streams that have already started report errors as SSE events.
+
 ## Test
 
 ```sh

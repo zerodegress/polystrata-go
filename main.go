@@ -19,11 +19,12 @@ import (
 )
 
 type config struct {
-	Model        string       `json:"model_id"`
-	Listen       string       `json:"listen"`
-	Tokenizer    string       `json:"tokenizer_gguf,omitempty"`
-	StartTimeout int          `json:"startup_timeout_seconds,omitempty"`
-	Engine       engineConfig `json:"engine"`
+	Model           string       `json:"model_id"`
+	Listen          string       `json:"listen"`
+	Tokenizer       string       `json:"tokenizer_gguf,omitempty"`
+	ProgressTimeout int          `json:"progress_timeout_seconds,omitempty"`
+	StartTimeout    int          `json:"startup_timeout_seconds,omitempty"`
+	Engine          engineConfig `json:"engine"`
 }
 
 func loadConfig(path string) (config, error) {
@@ -71,6 +72,9 @@ func loadConfig(path string) (config, error) {
 	if c.Tokenizer == "" {
 		return c, errors.New("provide tokenizer_gguf or engine.args with --model PATH")
 	}
+	if c.ProgressTimeout < 0 || c.ProgressTimeout > 86400 {
+		return c, errors.New("progress_timeout_seconds must be between 0 and 86400")
+	}
 	if c.StartTimeout == 0 {
 		c.StartTimeout = 1800
 	}
@@ -110,15 +114,20 @@ func run(path string, check bool) error {
 		return err
 	}
 	defer listener.Close()
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	startCtx, stop := context.WithTimeout(ctx, time.Duration(c.StartTimeout)*time.Second)
+	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	startCtx, stop := context.WithTimeout(signals, time.Duration(c.StartTimeout)*time.Second)
 	e, err := startEngine(startCtx, c.Engine)
 	stop()
 	if err != nil {
 		return err
 	}
 	defer e.close()
+	if c.ProgressTimeout > 0 {
+		e.progressTimeout = time.Duration(c.ProgressTimeout) * time.Second
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(errUnavailable)
 	a := &api{model: c.Model, engine: e, tok: tok}
 	srv := &http.Server{
 		Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
@@ -127,23 +136,22 @@ func run(path string, check bool) error {
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(listener) }()
 	log.Printf("serving %s at http://%s/v1 (context %d)", c.Model, listener.Addr(), e.maxContext)
+	var exitErr error
 	select {
-	case err := <-served:
-		cancel()
-		return err
+	case exitErr = <-served:
 	case <-e.done:
-		cancel()
-		_ = srv.Close()
-		return fmt.Errorf("strata-poly exited: %v\n%s", e.waitErr, e.log.text())
-	case <-ctx.Done():
-		grace, end := context.WithTimeout(context.Background(), 20*time.Second)
-		defer end()
-		if err := srv.Shutdown(grace); err != nil {
-			_ = srv.Close()
-			return err
-		}
-		return nil
+		exitErr = fmt.Errorf("strata-poly exited: %v\n%s", e.waitErr, e.log.text())
+	case <-signals.Done():
 	}
+	// Keep connected clients alive long enough for their handlers to report shutdown.
+	cancel(errUnavailable)
+	grace, end := context.WithTimeout(context.Background(), 25*time.Second)
+	defer end()
+	if err := srv.Shutdown(grace); err != nil {
+		_ = srv.Close()
+		return errors.Join(exitErr, err)
+	}
+	return exitErr
 }
 
 func main() {

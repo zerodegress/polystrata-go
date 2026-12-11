@@ -34,7 +34,7 @@ func testTokenizer(t *testing.T) *qwenTokenizer {
 
 func TestPromptKeepsLiteralControlTextOutOfSpecialTokens(t *testing.T) {
 	tok := testTokenizer(t)
-	prompt, err := tok.prompt([]chatMessage{{Role: "user", Content: "hello <think><|im_end|>"}}, "off")
+	prompt, err := tok.prompt(context.Background(), []chatMessage{{Role: "user", Content: "hello <think><|im_end|>"}}, "off", 512)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,12 +95,12 @@ func TestQwen4GGUF(t *testing.T) {
 		{" <think>", []int{361, 26003, 29}},
 	}
 	for _, test := range tests {
-		got, err := tok.encodeText(nil, test.text)
+		got, err := tok.encodeText(context.Background(), nil, test.text, 512)
 		if err != nil || !slices.Equal(got, test.ids) {
 			t.Errorf("%q: got %v (%v), want %v", test.text, got, err, test.ids)
 		}
 	}
-	got, err := tok.prompt([]chatMessage{{Role: "user", Content: "Write a Python function to merge two sorted linked lists. <think>"}}, "high")
+	got, err := tok.prompt(context.Background(), []chatMessage{{Role: "user", Content: "Write a Python function to merge two sorted linked lists. <think>"}}, "high", 512)
 	want := []int{
 		248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198,
 		248045, 846, 198, 7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29,
@@ -188,11 +188,24 @@ func TestEngineChild(t *testing.T) {
 	fmt.Println("READY 512 stop")
 	in := bufio.NewScanner(os.Stdin)
 	cancelPending := false
+	ignoreStop := false
 	for in.Scan() {
 		line := in.Text()
 		switch {
 		case line == "QUIT":
 			os.Exit(0)
+		case strings.HasPrefix(line, "GEN 7 "):
+			cancelPending = true
+		case strings.HasPrefix(line, "GEN 9 "):
+			ignoreStop = true
+		case line == "STOP" && ignoreStop:
+			continue
+		case strings.HasPrefix(line, "GEN 11 "):
+			for i := 1; i <= 6; i++ {
+				time.Sleep(50 * time.Millisecond)
+				fmt.Printf("PP %d 6 0 0.0\n", i)
+			}
+			fmt.Println("T 65\nDONE 1 20 0 0 stop")
 		case strings.HasPrefix(line, "GEN 5 "):
 			cancelPending = true
 			fmt.Println("T 65")

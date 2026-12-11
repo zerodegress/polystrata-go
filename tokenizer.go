@@ -2,6 +2,7 @@ package main
 
 import (
 	"container/heap"
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -10,15 +11,18 @@ import (
 	"unicode/utf8"
 )
 
+var errPromptTooLong = errors.New("prompt and generation budget exceed the model context window")
+
 type tokenPair struct{ left, right string }
 type qwenTokenizer struct {
-	plain   map[string]int
-	ranks   map[tokenPair]int
-	special map[string]int
-	pieces  []string
-	control []bool
-	types   []uint32
-	eos     int
+	plain         map[string]int
+	ranks         map[tokenPair]int
+	special       map[string]int
+	pieces        []string
+	control       []bool
+	types         []uint32
+	eos           int
+	maxPieceBytes int
 }
 
 func byteAlphabet() map[rune]byte {
@@ -70,6 +74,7 @@ func newTokenizer(m tokenizerMetadata) (*qwenTokenizer, error) {
 		}
 		t.pieces[id] = raw
 		t.plain[raw] = id
+		t.maxPieceBytes = max(t.maxPieceBytes, len(raw))
 	}
 	for i := range 256 {
 		if _, ok := t.plain[string([]byte{byte(i)})]; !ok {
@@ -117,70 +122,104 @@ func nextPiece(s string) int {
 	return end
 }
 
-type mergeCandidate struct {
-	rank, left, right   int
-	leftText, rightText string
+// A symbol's byte offset is its index. Each live symbol has at most one
+// candidate (the pair with its right neighbour), updated in place on merge.
+type symbol struct {
+	prev, next      int
+	rank, heapIndex int
 }
 
-type mergeHeap []mergeCandidate
-
-func (h mergeHeap) Len() int { return len(h) }
-func (h mergeHeap) Less(i, j int) bool {
-	a, b := h[i], h[j]
-	return a.rank < b.rank || a.rank == b.rank && a.left < b.left
+type mergeHeap struct {
+	symbols    []symbol
+	candidates []int
 }
-func (h mergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *mergeHeap) Push(v any)   { *h = append(*h, v.(mergeCandidate)) }
+
+func (h *mergeHeap) Len() int { return len(h.candidates) }
+func (h *mergeHeap) Less(i, j int) bool {
+	a, b := h.candidates[i], h.candidates[j]
+	x, y := h.symbols[a].rank, h.symbols[b].rank
+	return x < y || x == y && a < b
+}
+func (h *mergeHeap) Swap(i, j int) {
+	a, b := h.candidates[i], h.candidates[j]
+	h.candidates[i], h.candidates[j] = b, a
+	h.symbols[a].heapIndex, h.symbols[b].heapIndex = j, i
+}
+func (h *mergeHeap) Push(v any) {
+	i := v.(int)
+	h.symbols[i].heapIndex = len(h.candidates)
+	h.candidates = append(h.candidates, i)
+}
 func (h *mergeHeap) Pop() any {
-	old := *h
-	v := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return v
+	last := len(h.candidates) - 1
+	i := h.candidates[last]
+	h.candidates = h.candidates[:last]
+	h.symbols[i].heapIndex = -1
+	return i
 }
 
-func (t *qwenTokenizer) encodePiece(out []int, piece string) ([]int, error) {
-	if id, ok := t.plain[piece]; ok && t.types[id] != 5 { // Qwen4 applies ignore_merges.
+func (t *qwenTokenizer) encodePiece(ctx context.Context, out []int, piece string, limit int) ([]int, error) {
+	if id, ok := t.plain[piece]; ok && t.types[id] != 5 {
 		return append(out, id), nil
 	}
-	type symbol struct {
-		start, end, prev, next int
-	}
-	symbols := make([]symbol, len(piece))
-	for i := range symbols {
-		symbols[i] = symbol{i, i + 1, i - 1, i + 1}
-	}
-	symbols[len(symbols)-1].next = -1
-	var candidates mergeHeap
-	push := func(i, j int) {
-		if i < 0 || j < 0 {
+	n := len(piece)
+	symbols := make([]symbol, n)
+	h := &mergeHeap{symbols: symbols, candidates: make([]int, 0, n)}
+	update := func(i int) {
+		if i < 0 {
 			return
 		}
-		a, b := symbols[i], symbols[j]
-		left, right := piece[a.start:a.end], piece[b.start:b.end]
-		if rank, ok := t.ranks[tokenPair{left, right}]; ok {
-			heap.Push(&candidates, mergeCandidate{rank, i, j, left, right})
+		left := &symbols[i]
+		j := left.next
+		rank, ok := 0, false
+		if j < n {
+			rank, ok = t.ranks[tokenPair{piece[i:j], piece[j:symbols[j].next]}]
+		}
+		if !ok {
+			if left.heapIndex >= 0 {
+				heap.Remove(h, left.heapIndex)
+			}
+			return
+		}
+		left.rank = rank
+		if left.heapIndex >= 0 {
+			heap.Fix(h, left.heapIndex)
+		} else {
+			heap.Push(h, i)
 		}
 	}
-	for i := 0; i+1 < len(symbols); i++ {
-		push(i, i+1)
-	}
-	for candidates.Len() > 0 {
-		m := heap.Pop(&candidates).(mergeCandidate)
-		a, b := &symbols[m.left], &symbols[m.right]
-		if a.start < 0 || b.start < 0 || a.next != m.right ||
-			piece[a.start:a.end] != m.leftText || piece[b.start:b.end] != m.rightText {
-			continue
+	for i := n - 1; i >= 0; i-- {
+		if i%1024 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		a.end, a.next, b.start = b.end, b.next, -1
-		if a.next >= 0 {
-			symbols[a.next].prev = m.left
-		}
-		push(a.prev, m.left)
-		push(m.left, a.next)
+		symbols[i] = symbol{prev: i - 1, next: i + 1, heapIndex: -1}
+		update(i)
 	}
-	for i := 0; i >= 0; i = symbols[i].next {
-		s := symbols[i]
-		id, ok := t.plain[piece[s.start:s.end]]
+	for merges := 0; h.Len() > 0; merges++ {
+		if merges%1024 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		i := heap.Pop(h).(int)
+		j := symbols[i].next
+		if symbols[j].heapIndex >= 0 {
+			heap.Remove(h, symbols[j].heapIndex)
+		}
+		next := symbols[j].next
+		symbols[i].next = next
+		if next < n {
+			symbols[next].prev = i
+		}
+		update(i)
+		update(symbols[i].prev)
+	}
+	for i := 0; i < n; i = symbols[i].next {
+		if len(out) >= limit {
+			return nil, errPromptTooLong
+		}
+		if len(out)%1024 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		id, ok := t.plain[piece[i:symbols[i].next]]
 		if !ok {
 			return nil, errors.New("BPE merge produced an unknown token")
 		}
@@ -189,11 +228,18 @@ func (t *qwenTokenizer) encodePiece(out []int, piece string) ([]int, error) {
 	return out, nil
 }
 
-func (t *qwenTokenizer) encodeText(out []int, s string) ([]int, error) {
+func (t *qwenTokenizer) encodeText(ctx context.Context, out []int, s string, limit int) ([]int, error) {
 	for s != "" {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Reject impossible prompts before allocating the merge heap.
+		if len(out) >= limit || (len(s)-1)/t.maxPieceBytes >= limit-len(out) {
+			return nil, errPromptTooLong
+		}
 		n := nextPiece(s)
 		var err error
-		out, err = t.encodePiece(out, s[:n])
+		out, err = t.encodePiece(ctx, out, s[:n], limit)
 		if err != nil {
 			return nil, err
 		}
@@ -202,21 +248,33 @@ func (t *qwenTokenizer) encodeText(out []int, s string) ([]int, error) {
 	return out, nil
 }
 
-func (t *qwenTokenizer) prompt(messages []chatMessage, effort string) ([]int, error) {
+func (t *qwenTokenizer) prompt(ctx context.Context, messages []chatMessage, effort string, limit int) ([]int, error) {
 	var ids []int
 	var encodeErr error
 	addText := func(text string) {
 		if encodeErr == nil {
-			ids, encodeErr = t.encodeText(ids, text)
+			ids, encodeErr = t.encodeText(ctx, ids, text, limit)
 		}
 	}
-	addSpecial := func(token string) { ids = append(ids, t.special[token]) }
+	addSpecial := func(token string) {
+		if encodeErr != nil {
+			return
+		}
+		if len(ids) >= limit {
+			encodeErr = errPromptTooLong
+			return
+		}
+		ids = append(ids, t.special[token])
+	}
 	// Content is byte-BPE encoded separately from template control tokens.
 	addSpecial("<|im_start|>")
 	addText("system\nReasoning effort is set to " + effort + ".")
 	addSpecial("<|im_end|>")
 	addText("\n")
 	for _, m := range messages {
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
 		role := m.Role
 		if role == "developer" {
 			role = "system"

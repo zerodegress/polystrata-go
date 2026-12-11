@@ -12,15 +12,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
+	errStalled     = errors.New("strata-poly stopped making progress")
 	errQueueFull   = errors.New("inference queue is full")
 	errUnavailable = errors.New("inference engine is unavailable")
 )
 
 const stopTimeout = 15 * time.Second
+const defaultProgressTimeout = 300 * time.Second
 
 type engineConfig struct {
 	Executable string   `json:"executable"`
@@ -29,19 +32,22 @@ type engineConfig struct {
 }
 
 type engine struct {
-	cmd        *exec.Cmd
-	in         *os.File
-	out        *os.File
-	lines      chan string
-	lifetime   chan struct{}
-	done       chan struct{}
-	lane       chan struct{}
-	queue      chan struct{}
-	stopOnce   sync.Once
-	maxContext int
-	waitErr    error
-	readErr    error
-	log        *engineLog
+	cmd             *exec.Cmd
+	in              *os.File
+	out             *os.File
+	lines           chan string
+	lifetime        chan struct{}
+	done            chan struct{}
+	lane            chan struct{}
+	queue           chan struct{}
+	stopOnce        sync.Once
+	maxContext      int
+	progressTimeout time.Duration
+	stopGrace       time.Duration
+	stalled         atomic.Bool
+	waitErr         error
+	readErr         error
+	log             *engineLog
 }
 
 type engineLog struct {
@@ -99,6 +105,7 @@ func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
 	e := &engine{
 		cmd: cmd, in: in.(*os.File), out: out, lines: make(chan string, 128),
 		lifetime: make(chan struct{}), done: make(chan struct{}),
+		progressTimeout: defaultProgressTimeout, stopGrace: stopTimeout,
 		lane: make(chan struct{}, 1), queue: make(chan struct{}, 17), log: stderr,
 	}
 	go func() {
@@ -156,6 +163,9 @@ func (e *engine) waitReady(ctx context.Context) error {
 }
 
 func (e *engine) healthy() bool {
+	if e.stalled.Load() {
+		return false
+	}
 	select {
 	case <-e.done:
 		return false
@@ -200,31 +210,49 @@ func (e *engine) close() {
 }
 
 type generationResult struct {
-	tokens int
-	finish string
+	promptTokens int
+	tokens       int
+	finish       string
 }
 
-func (e *engine) generate(ctx context.Context, command string, onToken func(int) (bool, error)) (generationResult, error) {
-	var result generationResult
+// Count reading, waiting and generating requests against the same capacity.
+func (e *engine) admit() error {
 	if !e.healthy() {
-		return result, errUnavailable
+		return errUnavailable
 	}
 	select {
 	case e.queue <- struct{}{}:
-		defer func() { <-e.queue }()
+		return nil
 	default:
-		return result, errQueueFull
+		return errQueueFull
 	}
+}
+
+// Only the request that owns the engine allocates BPE workspace.
+func (e *engine) acquire(ctx context.Context) error {
 	select {
 	case e.lane <- struct{}{}:
-		defer func() { <-e.lane }()
+		if err := ctx.Err(); err != nil {
+			<-e.lane
+			return err
+		}
+		if !e.healthy() {
+			<-e.lane
+			return errUnavailable
+		}
+		return nil
 	case <-ctx.Done():
-		return result, ctx.Err()
+		return ctx.Err()
 	case <-e.done:
-		return result, errUnavailable
+		return errUnavailable
 	case <-e.lifetime:
-		return result, errUnavailable
+		return errUnavailable
 	}
+}
+
+// The caller owns the lane until DONE, ERR or engine termination.
+func (e *engine) generate(ctx context.Context, command string, onToken func(int) (bool, error)) (generationResult, error) {
+	var result generationResult
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -233,6 +261,10 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 		return result, fmt.Errorf("send GEN: %w", err)
 	}
 
+	progress := time.NewTimer(e.progressTimeout)
+	defer progress.Stop()
+	progressDeadline := progress.C
+	prefilled := -1
 	requestDone := ctx.Done()
 	var stopDeadline <-chan time.Time
 	var stopTimer *time.Timer
@@ -241,12 +273,14 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 		if stopTimer != nil {
 			return nil
 		}
+		progress.Stop()
+		progressDeadline = nil
 		requestDone, requestErr = nil, err
 		if err := e.send("STOP\n"); err != nil {
 			e.kill()
 			return err
 		}
-		stopTimer = time.NewTimer(stopTimeout)
+		stopTimer = time.NewTimer(e.stopGrace)
 		stopDeadline = stopTimer.C
 		return nil
 	}
@@ -257,26 +291,35 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 	}()
 	for {
 		select {
+		case <-progressDeadline:
+			e.stalled.Store(true)
+			if err := stop(errStalled); err != nil {
+				return result, errors.Join(errStalled, err)
+			}
 		case <-requestDone:
 			if err := stop(ctx.Err()); err != nil {
 				return result, err
 			}
 		case <-stopDeadline:
 			e.kill()
-			return result, errors.New("strata-poly did not finish after STOP")
+			return result, errors.Join(requestErr, errors.New("strata-poly did not finish after STOP"))
 		case line, ok := <-e.lines:
 			if !ok {
 				e.kill()
-				if e.readErr != nil {
-					return result, e.readErr
-				}
-				return result, errUnavailable
+				return result, errors.Join(requestErr, errUnavailable, e.readErr)
 			}
 			fields := strings.Fields(line)
 			if len(fields) == 0 {
 				continue
 			}
 			switch fields[0] {
+			case "RESUME", "PP":
+				if len(fields) >= 2 && stopTimer == nil {
+					if n, err := strconv.Atoi(fields[1]); err == nil && n > prefilled {
+						prefilled = n
+						progress.Reset(e.progressTimeout)
+					}
+				}
 			case "T":
 				if stopTimer != nil {
 					continue
@@ -290,6 +333,7 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 					e.kill()
 					return result, fmt.Errorf("invalid token event %q", line)
 				}
+				progress.Reset(e.progressTimeout)
 				if stopped, err := onToken(id); stopped || err != nil {
 					if err := stop(err); err != nil {
 						return result, err
@@ -309,9 +353,14 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 				if fields[5] == "length" && stopTimer == nil {
 					finish = "length"
 				}
-				return generationResult{n, finish}, requestErr
+				e.stalled.Store(false)
+				return generationResult{tokens: n, finish: finish}, requestErr
 			case "ERR":
+				e.stalled.Store(false)
 				log.Printf("strata-poly: %s", line)
+				if requestErr != nil {
+					return result, requestErr
+				}
 				return result, fmt.Errorf("engine rejected generation: %s", strings.TrimSpace(strings.TrimPrefix(line, "ERR")))
 			}
 		case <-e.lifetime:

@@ -2,6 +2,7 @@
   "model_id": "qwen4-local",
   "listen": "127.0.0.1:8080",
   "startup_timeout_seconds": 180,
+  "progress_timeout_seconds": 300,
   "engine": {
     "executable": "/path/to/strata-poly",
     "args": [

@@ -81,6 +81,13 @@ func (r *chatRequest) validate(model string) error {
 	if r.MaxTokens != nil && r.MaxCompletionTokens != nil {
 		return errors.New("provide only max_tokens or max_completion_tokens")
 	}
+	if r.MaxCompletionTokens != nil {
+		r.MaxTokens = r.MaxCompletionTokens
+		r.MaxCompletionTokens = nil
+	}
+	if r.MaxTokens != nil && *r.MaxTokens < 1 {
+		return errors.New("generation budget must be positive")
+	}
 	if r.Effort == "" {
 		r.Effort = "off"
 	}
@@ -120,28 +127,17 @@ func (r *chatRequest) sampling() []samplingParam {
 	}
 }
 
-func (r *chatRequest) command(ids []int, contextSize int) (string, error) {
-	remaining := contextSize - len(ids)
-	if remaining <= 0 {
-		return "", errors.New("prompt exceeds the model context window")
-	}
-	n := min(512, remaining)
-	budget := r.MaxCompletionTokens
-	if budget == nil {
-		budget = r.MaxTokens
-	}
-	if budget != nil {
-		n = *budget
-		if n < 1 || n > remaining {
-			return "", fmt.Errorf("generation budget must be between 1 and %d tokens for this prompt", remaining)
-		}
-	}
+func (r *chatRequest) command(ids []int, n int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "GEN %d", n)
 	for _, param := range r.sampling() {
 		if param.value != nil {
 			fmt.Fprintf(&b, " %s=%s", param.native, strconv.FormatFloat(*param.value, 'g', -1, 64))
 		}
+	}
+	if (r.FrequencyPenalty != nil && *r.FrequencyPenalty != 0) ||
+		(r.PresencePenalty != nil && *r.PresencePenalty != 0) {
+		b.WriteString(" penalty_last_n=64")
 	}
 	if r.Seed != nil {
 		fmt.Fprintf(&b, " seed=%d", *r.Seed)
@@ -154,7 +150,7 @@ func (r *chatRequest) command(ids []int, contextSize int) (string, error) {
 		b.WriteString(strconv.Itoa(id))
 	}
 	b.WriteByte('\n')
-	return b.String(), nil
+	return b.String()
 }
 
 type usage struct {
@@ -221,6 +217,13 @@ func sendError(w http.ResponseWriter, status int, kind string, err error) {
 }
 
 func (a *api) chat(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	stream := &eventStream{w: w, control: http.NewResponseController(w)}
+	if err := a.engine.admit(); err != nil {
+		a.chatError(w, stream, ctx, err)
+		return
+	}
+	defer func() { <-a.engine.queue }()
 	var input chatRequest
 	d := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20))
 	d.DisallowUnknownFields()
@@ -236,23 +239,11 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 		sendError(w, http.StatusBadRequest, "invalid_request_error", err)
 		return
 	}
-	ids, err := a.tok.prompt(input.Messages, input.Effort)
-	if err != nil {
-		sendError(w, http.StatusInternalServerError, "tokenizer_error", err)
-		return
-	}
-	command, err := input.command(ids, a.engine.maxContext)
-	if err != nil {
-		sendError(w, http.StatusBadRequest, "invalid_request_error", err)
-		return
-	}
-
 	created := time.Now()
 	r := response{
 		ID: fmt.Sprintf("chatcmpl-%x-%x", created.UnixNano(), a.nextID.Add(1)), Created: created.Unix(), Model: a.model,
 		Object: "chat.completion",
 	}
-	stream := &eventStream{w: w, control: http.NewResponseController(w)}
 	var content, reasoning strings.Builder
 	if input.Stream {
 		r.Object = "chat.completion.chunk"
@@ -277,16 +268,16 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 		return nil
 	}
 	output := tokenOutput{tok: a.tok, thinking: input.Effort != "off", stops: input.Stop, emit: writeDelta}
-	result, err := a.engine.generate(req.Context(), command, output.accept)
+	result, err := a.infer(ctx, &input, output.accept)
 	if err == nil {
 		_, err = output.flush(true)
 	}
 	if err != nil {
-		a.chatError(w, stream, req.Context(), err)
+		a.chatError(w, stream, ctx, err)
 		return
 	}
 
-	u := &usage{Prompt: len(ids), Completion: result.tokens, Total: len(ids) + result.tokens}
+	u := &usage{Prompt: result.promptTokens, Completion: result.tokens, Total: result.promptTokens + result.tokens}
 	if !input.Stream {
 		r.Choices = []chatChoice{{Message: &chatMessage{Role: "assistant", Content: content.String(), Reasoning: reasoning.String()}, Finish: &result.finish}}
 		r.Usage = u
@@ -309,8 +300,38 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 	_ = stream.write([]byte("[DONE]"))
 }
 
+func (a *api) infer(ctx context.Context, input *chatRequest, onToken func(int) (bool, error)) (generationResult, error) {
+	if err := a.engine.acquire(ctx); err != nil {
+		return generationResult{}, err
+	}
+	defer func() { <-a.engine.lane }()
+	reserve := 1
+	if input.MaxTokens != nil {
+		reserve = *input.MaxTokens
+	}
+	ids, err := a.tok.prompt(ctx, input.Messages, input.Effort, a.engine.maxContext-reserve)
+	if err != nil {
+		return generationResult{}, err
+	}
+	n := reserve
+	if input.MaxTokens == nil {
+		n = min(512, a.engine.maxContext-len(ids))
+	}
+	result, err := a.engine.generate(ctx, input.command(ids, n), onToken)
+	result.promptTokens = len(ids)
+	return result, err
+}
+
 func (a *api) chatError(w http.ResponseWriter, stream *eventStream, ctx context.Context, err error) {
-	if ctx.Err() != nil {
+	if errors.Is(context.Cause(ctx), errUnavailable) {
+		if !errors.Is(err, errStalled) {
+			err = errUnavailable
+		}
+	} else if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, errPromptTooLong) {
+		sendError(w, http.StatusBadRequest, "invalid_request_error", err)
 		return
 	}
 	if stream.started {
@@ -318,7 +339,9 @@ func (a *api) chatError(w http.ResponseWriter, stream *eventStream, ctx context.
 		return
 	}
 	status := http.StatusBadGateway
-	if errors.Is(err, errUnavailable) {
+	if errors.Is(err, errStalled) {
+		status = http.StatusGatewayTimeout
+	} else if errors.Is(err, errUnavailable) {
 		status = http.StatusServiceUnavailable
 	} else if errors.Is(err, errQueueFull) {
 		status = http.StatusTooManyRequests
