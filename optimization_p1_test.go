@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBaseDraftVocabulary(t *testing.T) {
@@ -53,5 +58,59 @@ func TestCompletionMetrics(t *testing.T) {
 	}
 	if m := parseCompletionMetrics(strings.Fields("DONE 8 10 NaN 20 stop"), 8); m != nil {
 		t.Fatalf("expected invalid timing to be dropped: %+v", m)
+	}
+}
+
+func TestTokenFrequencyTracksCompletedRequestsAndPersists(t *testing.T) {
+	t.Setenv("POLYSTRATA_FAKE_ENGINE", "1")
+	tok := testTokenizer(t)
+	path := filepath.Join(t.TempDir(), "frequency.bin")
+	frequency := openTokenFrequency(path, tok.types)
+	stop := frequency.start()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e, err := startEngine(ctx, engineConfig{
+		Executable: os.Args[0], Args: []string{"-test.run=^TestEngineChild$", "--", "--native-test-arg"},
+		frequency: frequency,
+	})
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	defer e.close()
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+
+	request, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	if _, err := e.generate(request, "GEN 5 x\n", func(int) (bool, error) {
+		cancelRequest()
+		return false, nil
+	}); err == nil {
+		t.Fatal("expected canceled request")
+	}
+	if _, err := e.generate(ctx, "GEN 2 x\n", func(int) (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	out := httptest.NewRecorder()
+	(&api{engine: e, model: "test-model"}).routes().ServeHTTP(out, httptest.NewRequest("GET", "/stats", nil))
+	if out.Code != 200 || !strings.Contains(out.Body.String(), `"generated_tokens":2`) {
+		t.Fatalf("unexpected stats: %s", out.Body)
+	}
+	stop()
+	stop = nil
+	saved := openTokenFrequency(path, tok.types)
+	for id, count := range saved.counts {
+		var want uint64
+		if id == 'O' || id == 'K' {
+			want = 1
+		}
+		if count != want {
+			t.Fatalf("token %s count %d, want %d", strconv.Itoa(id), count, want)
+		}
 	}
 }

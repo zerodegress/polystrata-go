@@ -19,6 +19,7 @@ import (
 )
 
 type config struct {
+	AdaptiveVocab   bool         `json:"adaptive_vocab,omitempty"`
 	DataDir         string       `json:"data_dir,omitempty"`
 	Model           string       `json:"model_id"`
 	Listen          string       `json:"listen"`
@@ -122,14 +123,19 @@ func run(path string, check bool) error {
 	defer stopSignals()
 	startCtx, stop := context.WithTimeout(signals, time.Duration(c.StartTimeout)*time.Second)
 	engineCfg, lease := prepareOptimization(c, m)
-	e, err := startEngine(startCtx, engineCfg)
 	if lease != nil {
-		// The engine inherits the lease and holds it until it exits.
-		_ = lease.Close()
+		// Keep the wrapper's copy through the final frequency flush. The
+		// engine holds its own copy while it can still save expert counts.
+		defer lease.Close()
 	}
+	e, err := startEngine(startCtx, engineCfg)
 	stop()
 	if err != nil {
 		return err
+	}
+	if engineCfg.frequency != nil {
+		flushFrequency := engineCfg.frequency.start()
+		defer flushFrequency()
 	}
 	defer e.close()
 	if c.ProgressTimeout > 0 {

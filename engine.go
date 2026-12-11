@@ -30,6 +30,7 @@ type engineConfig struct {
 	Args         []string `json:"args"`
 	Dir          string   `json:"cwd,omitempty"`
 	profileLease *os.File
+	frequency    *tokenFrequency
 }
 
 type engine struct {
@@ -46,6 +47,7 @@ type engine struct {
 	progressTimeout time.Duration
 	stopGrace       time.Duration
 	stalled         atomic.Bool
+	frequency       *tokenFrequency
 	lastCompletion  atomic.Pointer[completionMetrics]
 	waitErr         error
 	readErr         error
@@ -108,7 +110,7 @@ func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
 	}
 
 	e := &engine{
-		cmd: cmd, in: in.(*os.File), out: out, lines: make(chan string, 128),
+		cmd: cmd, frequency: cfg.frequency, in: in.(*os.File), out: out, lines: make(chan string, 128),
 		lifetime: make(chan struct{}), done: make(chan struct{}),
 		progressTimeout: defaultProgressTimeout, stopGrace: stopTimeout,
 		lane: make(chan struct{}, 1), queue: make(chan struct{}, 17), log: stderr,
@@ -258,6 +260,10 @@ func (e *engine) acquire(ctx context.Context) error {
 // The caller owns the lane until DONE, ERR or engine termination.
 func (e *engine) generate(ctx context.Context, command string, onToken func(int) (bool, error)) (generationResult, error) {
 	var result generationResult
+	var pending map[int]uint64
+	if e.frequency != nil {
+		pending = make(map[int]uint64)
+	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -339,6 +345,9 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 					return result, fmt.Errorf("invalid token event %q", line)
 				}
 				progress.Reset(e.progressTimeout)
+				if pending != nil {
+					e.frequency.track(pending, id)
+				}
 				if stopped, err := onToken(id); stopped || err != nil {
 					if err := stop(err); err != nil {
 						return result, err
@@ -355,6 +364,9 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 					return result, fmt.Errorf("invalid completion event %q", line)
 				}
 				e.lastCompletion.Store(parseCompletionMetrics(fields, n))
+				if pending != nil && requestErr == nil {
+					e.frequency.commit(pending)
+				}
 				finish := "stop"
 				if fields[5] == "length" && stopTimer == nil {
 					finish = "length"

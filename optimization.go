@@ -173,7 +173,7 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 	model := lastEngineValue(cfg.Args, "--model")
 	profile := !hasEngineOption(cfg.Args, "--expert-profile")
 	draft := draftDiscoveryAllowed(cfg.Args)
-	if model == "" || (!profile && !draft) {
+	if model == "" || (!profile && !draft && !c.AdaptiveVocab) {
 		return cfg, nil
 	}
 	dir, err := optimizationDataDir(c.DataDir)
@@ -206,7 +206,7 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 	}
 	profile = profile && m.blocks > m.nextn && m.experts > 0
 	draft = draft && m.nextn > 0 && len(m.tokens) > 0
-	if !profile && !draft {
+	if !profile && !draft && !c.AdaptiveVocab {
 		return cfg, nil
 	}
 	files, err := modelFiles(cfg, model, m.shards)
@@ -231,6 +231,14 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 	}
 
 	cfg.Args = append([]string(nil), cfg.Args...)
+	var tokenizerID string
+	if draft || c.AdaptiveVocab {
+		tokenizerID = tokenizerFingerprint(m)
+	}
+	if c.AdaptiveVocab && len(m.tokens) > 0 && len(m.tokens) == len(m.types) {
+		path := filepath.Join(state, "token-frequency-v1-"+tokenizerID+".bin")
+		cfg.frequency = openTokenFrequency(path, m.types)
+	}
 	if profile {
 		target := filepath.Join(state, profileName)
 		validate := func(data []byte) bool { return validProfile(data, m.blocks-m.nextn, m.experts) }
@@ -245,7 +253,7 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 			cfg.Args = append(cfg.Args, "--draft-vocab-file", target)
 			log.Printf("using draft vocabulary at %s", target)
 		} else {
-			target, err := cachedDraftVocabulary(dir, tokenizerFingerprint(m), m)
+			target, err := cachedDraftVocabulary(dir, tokenizerID, m)
 			if err != nil {
 				log.Printf("generate base draft vocabulary: %v", err)
 			} else if target != "" {
@@ -254,7 +262,7 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 			}
 		}
 	}
-	if !profile {
+	if !profile && cfg.frequency == nil {
 		lease.Close()
 		return cfg, nil
 	}

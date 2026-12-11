@@ -60,3 +60,10 @@ See [the seed notice](assets/README.md) for its source and license.
 decode times, MTP acceptance, prompt reuse, and cache counters when the engine
 reports them. The latest sample stays in memory and resets on restart.
 
+Set `"adaptive_vocab": true` to collect aggregate token counts for completed
+requests. The setting defaults to false. It counts generated non-control
+tokens, including generated reasoning, and stores no prompt text or output
+sequence. The fixed-size per-model histogram is saved every 30 seconds when
+changed and on graceful shutdown. It includes the tokenizer fingerprint so a
+different tokenizer starts a fresh histogram. The histogram is input for future
+adaptive vocabulary selection.
