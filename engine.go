@@ -46,6 +46,7 @@ type engine struct {
 	progressTimeout time.Duration
 	stopGrace       time.Duration
 	stalled         atomic.Bool
+	lastCompletion  atomic.Pointer[completionMetrics]
 	waitErr         error
 	readErr         error
 	log             *engineLog
@@ -353,6 +354,7 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 					e.kill()
 					return result, fmt.Errorf("invalid completion event %q", line)
 				}
+				e.lastCompletion.Store(parseCompletionMetrics(fields, n))
 				finish := "stop"
 				if fields[5] == "length" && stopTimer == nil {
 					finish = "length"

@@ -47,7 +47,7 @@ On first use, a compatible `expert-profile.txt` next to the GGUF can seed the co
 
 Explicit engine options take precedence. If the state directory is unavailable or held by another engine, the server starts without managed optimization data. An explicit `--expert-profile` path remains the caller's responsibility and should only have one writer.
 
-### Base vocabulary
+### Base vocabulary and runtime statistics
 
 If no companion vocabulary is available and the MTP options allow it, the server
 can build one from the GGUF in Go. It uses the embedded English/code seed only
@@ -55,4 +55,8 @@ when the tokenizer matches the verified Qwen4 fingerprint. It appends CJK
 tokens in ID order and stores the reusable vocabulary under
 `v1/tokenizers/<tokenizer-fingerprint>/draft-vocab-base-v1.bin`.
 See [the seed notice](assets/README.md) for its source and license.
+
+`GET /stats` reports the most recent engine completion, including prefill and
+decode times, MTP acceptance, prompt reuse, and cache counters when the engine
+reports them. The latest sample stays in memory and resets on restart.
 

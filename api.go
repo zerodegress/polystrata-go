@@ -197,6 +197,9 @@ func (a *api) routes() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "context_size": a.engine.maxContext})
 	})
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"model": a.model, "last_completion": a.engine.lastCompletion.Load()})
+	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"object": "list", "data": []map[string]any{{"id": a.model, "object": "model", "owned_by": "local"}},

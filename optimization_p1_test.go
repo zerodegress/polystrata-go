@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -36,5 +37,21 @@ func TestBaseDraftVocabulary(t *testing.T) {
 	m.tokens[0] += "changed"
 	if got, err := cachedDraftVocabulary(dir, tokenizerFingerprint(m), m); got != "" || err != nil {
 		t.Fatalf("mismatched tokenizer received an embedded seed: %q, %v", got, err)
+	}
+}
+
+func TestCompletionMetrics(t *testing.T) {
+	m := parseCompletionMetrics(strings.Fields("DONE 8 10 4 20 length 2 4 6 100 120 3 4 1.5 4 1"), 8)
+	if m == nil || m.Prompt != 10 || m.Finish != "length" || *m.PrefillRate != 1000 || *m.DecodeRate != 400 ||
+		*m.AcceptanceRate != 0.5 || *m.ExpertsFromVRAM != 100 || *m.Experts != 120 || *m.RAMBlobs != 3 ||
+		*m.FileBlobs != 4 || *m.FileMB != 1.5 || *m.Offloaded != 1 {
+		t.Fatalf("unexpected metrics: %+v", m)
+	}
+	legacy := parseCompletionMetrics(strings.Fields("DONE 8 10 4 20 stop"), 8)
+	if legacy == nil || legacy.DraftsOffered != nil || legacy.PromptRead != nil {
+		t.Fatalf("unexpected legacy metrics: %+v", legacy)
+	}
+	if m := parseCompletionMetrics(strings.Fields("DONE 8 10 NaN 20 stop"), 8); m != nil {
+		t.Fatalf("expected invalid timing to be dropped: %+v", m)
 	}
 }
