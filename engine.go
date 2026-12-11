@@ -1,0 +1,321 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	errQueueFull   = errors.New("inference queue is full")
+	errUnavailable = errors.New("inference engine is unavailable")
+)
+
+const stopTimeout = 15 * time.Second
+
+type engineConfig struct {
+	Executable string   `json:"executable"`
+	Args       []string `json:"args"`
+	Dir        string   `json:"cwd,omitempty"`
+}
+
+type engine struct {
+	cmd        *exec.Cmd
+	in         *os.File
+	out        *os.File
+	lines      chan string
+	lifetime   chan struct{}
+	done       chan struct{}
+	lane       chan struct{}
+	queue      chan struct{}
+	stopOnce   sync.Once
+	maxContext int
+	waitErr    error
+	readErr    error
+	log        *engineLog
+}
+
+type engineLog struct {
+	mu   sync.Mutex
+	tail string
+}
+
+func (l *engineLog) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tail += string(b)
+	if len(l.tail) > 4096 {
+		l.tail = l.tail[len(l.tail)-4096:]
+	}
+	return os.Stderr.Write(b)
+}
+
+func (l *engineLog) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.TrimSpace(l.tail)
+}
+
+func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
+	args := append([]string(nil), cfg.Args...)
+	hasServe := false
+	for _, arg := range args {
+		hasServe = hasServe || arg == "--serve"
+	}
+	if !hasServe {
+		args = append(args, "--serve")
+	}
+	cmd := exec.Command(cfg.Executable, args...)
+	cmd.Dir = cfg.Dir
+	stderr := &engineLog{}
+	cmd.Stderr = stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, writer, err := os.Pipe()
+	if err != nil {
+		in.Close()
+		return nil, err
+	}
+	cmd.Stdout = writer
+	err = cmd.Start()
+	writer.Close()
+	if err != nil {
+		in.Close()
+		out.Close()
+		return nil, err
+	}
+
+	e := &engine{
+		cmd: cmd, in: in.(*os.File), out: out, lines: make(chan string, 128),
+		lifetime: make(chan struct{}), done: make(chan struct{}),
+		lane: make(chan struct{}, 1), queue: make(chan struct{}, 17), log: stderr,
+	}
+	go func() {
+		e.waitErr = cmd.Wait()
+		close(e.done)
+	}()
+	go e.readLines()
+	if err := e.waitReady(ctx); err != nil {
+		e.kill()
+		<-e.done
+		return nil, fmt.Errorf("start strata-poly: %w (process: %v)\n%s", err, e.waitErr, stderr.text())
+	}
+	return e, nil
+}
+
+func (e *engine) readLines() {
+	defer close(e.lines)
+	s := bufio.NewScanner(e.out)
+	s.Buffer(make([]byte, 8192), 1<<20)
+	for s.Scan() {
+		select {
+		case e.lines <- s.Text():
+		case <-e.lifetime:
+			return
+		}
+	}
+	e.readErr = s.Err()
+}
+
+func (e *engine) waitReady(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case line, ok := <-e.lines:
+			if !ok {
+				if e.readErr != nil {
+					return e.readErr
+				}
+				return errors.New("engine closed stdout before READY")
+			}
+			switch fields := strings.Fields(line); {
+			case len(fields) >= 3 && fields[0] == "READY" && fields[2] == "stop":
+				n, err := strconv.Atoi(fields[1])
+				if err != nil || n < 1 {
+					return fmt.Errorf("invalid context in %q", line)
+				}
+				e.maxContext = n
+				return nil
+			case strings.HasPrefix(line, "ERR "):
+				return errors.New(line)
+			}
+		}
+	}
+}
+
+func (e *engine) healthy() bool {
+	select {
+	case <-e.done:
+		return false
+	case <-e.lifetime:
+		return false
+	default:
+		return true
+	}
+}
+
+func (e *engine) kill() {
+	e.stopOnce.Do(func() {
+		close(e.lifetime)
+		e.cmd.Process.Kill()
+		e.out.Close()
+	})
+}
+
+func (e *engine) send(command string) error {
+	if err := e.in.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	_, err := io.WriteString(e.in, command)
+	return err
+}
+
+func (e *engine) close() {
+	timer := time.NewTimer(stopTimeout)
+	defer timer.Stop()
+	select {
+	case <-e.done:
+	case e.lane <- struct{}{}:
+		_ = e.send("QUIT\n")
+		select {
+		case <-e.done:
+		case <-timer.C:
+		}
+	case <-timer.C:
+	}
+	e.kill()
+	<-e.done
+}
+
+type generationResult struct {
+	tokens int
+	finish string
+}
+
+func (e *engine) generate(ctx context.Context, command string, onToken func(int) (bool, error)) (generationResult, error) {
+	var result generationResult
+	if !e.healthy() {
+		return result, errUnavailable
+	}
+	select {
+	case e.queue <- struct{}{}:
+		defer func() { <-e.queue }()
+	default:
+		return result, errQueueFull
+	}
+	select {
+	case e.lane <- struct{}{}:
+		defer func() { <-e.lane }()
+	case <-ctx.Done():
+		return result, ctx.Err()
+	case <-e.done:
+		return result, errUnavailable
+	case <-e.lifetime:
+		return result, errUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if err := e.send(command); err != nil {
+		e.kill()
+		return result, fmt.Errorf("send GEN: %w", err)
+	}
+
+	requestDone := ctx.Done()
+	var stopDeadline <-chan time.Time
+	var stopTimer *time.Timer
+	var requestErr error
+	stop := func(err error) error {
+		if stopTimer != nil {
+			return nil
+		}
+		requestDone, requestErr = nil, err
+		if err := e.send("STOP\n"); err != nil {
+			e.kill()
+			return err
+		}
+		stopTimer = time.NewTimer(stopTimeout)
+		stopDeadline = stopTimer.C
+		return nil
+	}
+	defer func() {
+		if stopTimer != nil {
+			stopTimer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-requestDone:
+			if err := stop(ctx.Err()); err != nil {
+				return result, err
+			}
+		case <-stopDeadline:
+			e.kill()
+			return result, errors.New("strata-poly did not finish after STOP")
+		case line, ok := <-e.lines:
+			if !ok {
+				e.kill()
+				if e.readErr != nil {
+					return result, e.readErr
+				}
+				return result, errUnavailable
+			}
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			switch fields[0] {
+			case "T":
+				if stopTimer != nil {
+					continue
+				}
+				if len(fields) != 2 {
+					e.kill()
+					return result, fmt.Errorf("invalid token event %q", line)
+				}
+				id, err := strconv.Atoi(fields[1])
+				if err != nil {
+					e.kill()
+					return result, fmt.Errorf("invalid token event %q", line)
+				}
+				if stopped, err := onToken(id); stopped || err != nil {
+					if err := stop(err); err != nil {
+						return result, err
+					}
+				}
+			case "DONE":
+				if len(fields) < 6 {
+					e.kill()
+					return result, fmt.Errorf("invalid completion event %q", line)
+				}
+				n, err := strconv.Atoi(fields[1])
+				if err != nil || n < 0 {
+					e.kill()
+					return result, fmt.Errorf("invalid completion event %q", line)
+				}
+				finish := "stop"
+				if fields[5] == "length" && stopTimer == nil {
+					finish = "length"
+				}
+				return generationResult{n, finish}, requestErr
+			case "ERR":
+				log.Printf("strata-poly: %s", line)
+				return result, fmt.Errorf("engine rejected generation: %s", strings.TrimSpace(strings.TrimPrefix(line, "ERR")))
+			}
+		case <-e.lifetime:
+			return result, errUnavailable
+		}
+	}
+}
