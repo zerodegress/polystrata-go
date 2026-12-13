@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,9 +18,12 @@ import (
 )
 
 type chatMessage struct {
-	Role      string `json:"role"`
-	Content   string `json:"content"`
-	Reasoning string `json:"reasoning_content,omitempty"`
+	parts      []contentPart
+	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Reasoning  string     `json:"reasoning_content,omitempty"`
 }
 
 type stopSequences []string
@@ -35,7 +40,116 @@ func (s *stopSequences) UnmarshalJSON(raw []byte) error {
 	return json.Unmarshal(raw, (*[]string)(s))
 }
 
+type penaltyDefaults struct {
+	Repeat    *float64 `json:"repeat_penalty,omitempty"`
+	Frequency *float64 `json:"frequency_penalty,omitempty"`
+	LastN     *int     `json:"penalty_last_n,omitempty"`
+}
+
+func (d *penaltyDefaults) apply(r *chatRequest) {
+	if r.RepeatPenalty == nil {
+		r.RepeatPenalty = d.Repeat
+	}
+	if r.FrequencyPenalty == nil {
+		r.FrequencyPenalty = d.Frequency
+	}
+	if r.LastN == nil {
+		r.LastN = d.LastN
+	}
+}
+
+type samplingDefaults struct {
+	Temperature *float64          `json:"temperature,omitempty"`
+	TopP        *float64          `json:"top_p,omitempty"`
+	TopK        *int              `json:"top_k,omitempty"`
+	MinP        *float64          `json:"min_p,omitempty"`
+	Repeat      *float64          `json:"repeat_penalty,omitempty"`
+	Frequency   *float64          `json:"frequency_penalty,omitempty"`
+	Presence    *float64          `json:"presence_penalty,omitempty"`
+	LastN       *int              `json:"penalty_last_n,omitempty"`
+	Thinking    *samplingDefaults `json:"thinking,omitempty"`
+	NonThinking *samplingDefaults `json:"non_thinking,omitempty"`
+}
+
+func (d *samplingDefaults) applyFields(r *chatRequest) {
+	if d == nil {
+		return
+	}
+	if r.Temperature == nil {
+		r.Temperature = d.Temperature
+	}
+	if r.TopP == nil {
+		r.TopP = d.TopP
+	}
+	if r.TopK == nil {
+		r.TopK = d.TopK
+	}
+	if r.MinP == nil {
+		r.MinP = d.MinP
+	}
+	if r.RepeatPenalty == nil {
+		r.RepeatPenalty = d.Repeat
+	}
+	if r.FrequencyPenalty == nil {
+		r.FrequencyPenalty = d.Frequency
+	}
+	if r.PresencePenalty == nil {
+		r.PresencePenalty = d.Presence
+	}
+	if r.LastN == nil {
+		r.LastN = d.LastN
+	}
+}
+
+func (d *samplingDefaults) apply(r *chatRequest) {
+	if d == nil {
+		return
+	}
+	if r.Effort != "" && r.Effort != "off" {
+		d.Thinking.applyFields(r)
+	} else {
+		d.NonThinking.applyFields(r)
+	}
+	d.applyFields(r)
+}
+
+func (d *samplingDefaults) validate(nested bool) error {
+	if d == nil {
+		return nil
+	}
+	if nested && (d.Thinking != nil || d.NonThinking != nil) {
+		return errors.New("nested thinking/non_thinking profiles are not allowed")
+	}
+	var req chatRequest
+	d.applyFields(&req)
+	if req.RepeatPenalty != nil && *req.RepeatPenalty == 0 {
+		return errors.New("repeat_penalty must be positive")
+	}
+	if err := req.validateSampling(); err != nil {
+		return err
+	}
+	if err := d.Thinking.validate(true); err != nil {
+		return fmt.Errorf("thinking: %w", err)
+	}
+	if err := d.NonThinking.validate(true); err != nil {
+		return fmt.Errorf("non_thinking: %w", err)
+	}
+	return nil
+}
+
 type chatRequest struct {
+	pictureFile         string
+	imagePad            int
+	TopK                *int            `json:"top_k"`
+	MinP                *float64        `json:"min_p"`
+	RepeatPenalty       *float64        `json:"repeat_penalty"`
+	LastN               *int            `json:"penalty_last_n"`
+	Bias                map[int]float64 `json:"logit_bias"`
+	rawPrompt           *string
+	Tools               []toolDefinition `json:"tools"`
+	ToolChoice          json.RawMessage  `json:"tool_choice"`
+	ParallelTools       *bool            `json:"parallel_tool_calls"`
+	policy              toolPolicy
 	Model               string        `json:"model"`
 	Messages            []chatMessage `json:"messages"`
 	Stream              bool          `json:"stream"`
@@ -59,15 +173,15 @@ func (r *chatRequest) validate(model string) error {
 	if r.Model != model {
 		return errors.New("model is required and must match the loaded model")
 	}
-	if len(r.Messages) == 0 {
+	if r.rawPrompt == nil && len(r.Messages) == 0 {
 		return errors.New("messages must contain at least one turn")
 	}
-	if r.Messages[len(r.Messages)-1].Role != "user" {
-		return errors.New("the last message must have role user")
+	if r.rawPrompt == nil && r.Messages[len(r.Messages)-1].Role != "user" && r.Messages[len(r.Messages)-1].Role != "tool" {
+		return errors.New("the last message must have role user or tool")
 	}
 	for _, m := range r.Messages {
 		switch m.Role {
-		case "user", "system", "developer", "assistant":
+		case "user", "system", "developer", "assistant", "tool":
 		default:
 			return fmt.Errorf("unsupported message role %q", m.Role)
 		}
@@ -96,12 +210,29 @@ func (r *chatRequest) validate(model string) error {
 	default:
 		return errors.New("reasoning_effort must be off, low, high, or xhigh")
 	}
+	for id, v := range r.Bias {
+		if id < 0 || id > 2147483647 || v < -100 || v > 100 {
+			return errors.New("invalid logit_bias")
+		}
+	}
 	if len(r.Stop) > 4 {
 		return errors.New("stop supports at most four sequences")
 	}
 	for _, stop := range r.Stop {
 		if stop == "" || len(stop) > 1024 {
 			return errors.New("stop sequences must contain 1–1024 bytes")
+		}
+	}
+	if err := r.validateSampling(); err != nil {
+		return err
+	}
+	return r.validateTools()
+}
+
+func (r *chatRequest) validateSampling() error {
+	for _, v := range []*int{r.TopK, r.LastN} {
+		if v != nil && (*v < 0 || *v > 2147483647) {
+			return errors.New("invalid top_k or penalty_last_n")
 		}
 	}
 	for _, param := range r.sampling() {
@@ -120,6 +251,8 @@ type samplingParam struct {
 
 func (r *chatRequest) sampling() []samplingParam {
 	return []samplingParam{
+		{"min_p", "min_p", r.MinP, 0, 1},
+		{"repeat_penalty", "penalty_repeat", r.RepeatPenalty, 0, 100},
 		{"temperature", "temperature", r.Temperature, 0, 2},
 		{"top_p", "top_p", r.TopP, 0, 1},
 		{"frequency_penalty", "penalty_freq", r.FrequencyPenalty, -2, 2},
@@ -129,18 +262,40 @@ func (r *chatRequest) sampling() []samplingParam {
 
 func (r *chatRequest) command(ids []int, n int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "GEN %d", n)
+	if r.pictureFile != "" {
+		fmt.Fprintf(&b, "GENI %d image_pad=%d", n, r.imagePad)
+	} else {
+		fmt.Fprintf(&b, "GEN %d", n)
+	}
 	for _, param := range r.sampling() {
 		if param.value != nil {
 			fmt.Fprintf(&b, " %s=%s", param.native, strconv.FormatFloat(*param.value, 'g', -1, 64))
 		}
 	}
-	if (r.FrequencyPenalty != nil && *r.FrequencyPenalty != 0) ||
+	if r.TopK != nil {
+		fmt.Fprintf(&b, " top_k=%d", *r.TopK)
+	}
+	if len(r.Bias) > 0 {
+		b.WriteString(" logit_bias=")
+		for i, id := range slices.Sorted(maps.Keys(r.Bias)) {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "%d:%g", id, r.Bias[id])
+		}
+	}
+	if r.LastN != nil {
+		fmt.Fprintf(&b, " penalty_last_n=%d", *r.LastN)
+	} else if (r.RepeatPenalty != nil && *r.RepeatPenalty != 1) || (r.FrequencyPenalty != nil && *r.FrequencyPenalty != 0) ||
 		(r.PresencePenalty != nil && *r.PresencePenalty != 0) {
 		b.WriteString(" penalty_last_n=64")
 	}
 	if r.Seed != nil {
 		fmt.Fprintf(&b, " seed=%d", *r.Seed)
+	}
+	if r.pictureFile != "" {
+		b.WriteByte(' ')
+		b.WriteString(r.pictureFile)
 	}
 	b.WriteByte(' ')
 	for i, id := range ids {
@@ -160,9 +315,10 @@ type usage struct {
 }
 
 type chunkDelta struct {
-	Role      string `json:"role,omitempty"`
-	Content   string `json:"content,omitempty"`
-	Reasoning string `json:"reasoning_content,omitempty"`
+	ToolCalls []toolDelta `json:"tool_calls,omitempty"`
+	Role      string      `json:"role,omitempty"`
+	Content   string      `json:"content,omitempty"`
+	Reasoning string      `json:"reasoning_content,omitempty"`
 }
 
 type chatChoice struct {
@@ -182,10 +338,15 @@ type response struct {
 }
 
 type api struct {
-	model  string
-	engine *engine
-	tok    *qwenTokenizer
-	nextID atomic.Uint64
+	vision           visionConfig
+	defaultPenalties *penaltyDefaults
+	defaultSampling  *samplingDefaults
+	defaultTokens    int
+	bodyLimit        int64
+	model            string
+	engine           *engine
+	tok              *qwenTokenizer
+	nextID           atomic.Uint64
 }
 
 func (a *api) routes() http.Handler {
@@ -206,6 +367,8 @@ func (a *api) routes() http.Handler {
 		})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", a.chat)
+	mux.HandleFunc("POST /tokenize", a.tokenize)
+	mux.HandleFunc("POST /detokenize", a.detokenize)
 	return mux
 }
 
@@ -228,7 +391,7 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 	}
 	defer func() { <-a.engine.queue }()
 	var input chatRequest
-	d := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20))
+	d := json.NewDecoder(http.MaxBytesReader(w, req.Body, a.requestLimit()))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&input); err != nil {
 		sendError(w, http.StatusBadRequest, "invalid_request_error", err)
@@ -270,11 +433,7 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 		}
 		return nil
 	}
-	output := tokenOutput{tok: a.tok, thinking: input.Effort != "off", stops: input.Stop, emit: writeDelta}
-	result, err := a.infer(ctx, &input, output.accept)
-	if err == nil {
-		_, err = output.flush(true)
-	}
+	result, toolCalls, err := a.complete(ctx, &input, r.ID, writeDelta)
 	if err != nil {
 		a.chatError(w, stream, ctx, err)
 		return
@@ -282,13 +441,20 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 
 	u := &usage{Prompt: result.promptTokens, Completion: result.tokens, Total: result.promptTokens + result.tokens}
 	if !input.Stream {
-		r.Choices = []chatChoice{{Message: &chatMessage{Role: "assistant", Content: content.String(), Reasoning: reasoning.String()}, Finish: &result.finish}}
+		r.Choices = []chatChoice{{Message: &chatMessage{Role: "assistant", Content: content.String(), Reasoning: reasoning.String(), ToolCalls: toolCalls}, Finish: &result.finish}}
 		r.Usage = u
 		writeJSON(w, http.StatusOK, r)
 		return
 	}
 	if err := stream.start(r); err != nil {
 		return
+	}
+	for i, call := range toolCalls {
+		delta := &chunkDelta{ToolCalls: []toolDelta{{Index: i, toolCall: call}}}
+		r.Choices = []chatChoice{{Delta: delta}}
+		if err := stream.send(r); err != nil {
+			return
+		}
 	}
 	r.Choices = []chatChoice{{Delta: &chunkDelta{}, Finish: &result.finish}}
 	if err := stream.send(r); err != nil {
@@ -303,6 +469,29 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 	_ = stream.write([]byte("[DONE]"))
 }
 
+func (a *api) complete(ctx context.Context, input *chatRequest, id string, writeDelta func(string, bool) error) (generationResult, []toolCall, error) {
+	output := tokenOutput{tok: a.tok, thinking: input.Effort != "off" && input.policy.forced == "", stops: input.Stop, emit: writeDelta}
+	calls := toolOutput{text: &output, policy: input.policy, prefix: id}
+	accept := calls.accept
+	if a.tok != nil && a.tok.inkling {
+		ink := &inklingOutput{toolOutput: &calls}
+		accept = ink.accept
+		if name := forcedInklingName(input.policy); name != "" {
+			ink.capturing = true
+			ink.name.WriteString(name)
+			ink.body.WriteString(inklingPrefix(name))
+		}
+	} else if input.policy.forced != "" {
+		calls.capturing = true
+		calls.body.WriteString(input.policy.forced)
+	}
+	result, err := a.infer(ctx, input, accept)
+	if err == nil {
+		result.finish, err = calls.finish(result.finish)
+	}
+	return result, calls.calls, err
+}
+
 func (a *api) infer(ctx context.Context, input *chatRequest, onToken func(int) (bool, error)) (generationResult, error) {
 	if err := a.engine.acquire(ctx); err != nil {
 		return generationResult{}, err
@@ -312,17 +501,35 @@ func (a *api) infer(ctx context.Context, input *chatRequest, onToken func(int) (
 	if input.MaxTokens != nil {
 		reserve = *input.MaxTokens
 	}
-	ids, err := a.tok.prompt(ctx, input.Messages, input.Effort, a.engine.maxContext-reserve)
+	cleanup, err := a.encodeImages(ctx, input, a.engine.maxContext-reserve)
+	if err != nil {
+		return generationResult{}, err
+	}
+	defer cleanup()
+	var ids []int
+	if input.rawPrompt != nil {
+		ids, err = a.tok.encodeText(ctx, nil, *input.rawPrompt, a.engine.maxContext-reserve)
+	} else {
+		ids, err = a.tok.requestPrompt(ctx, input, a.engine.maxContext-reserve)
+	}
 	if err != nil {
 		return generationResult{}, err
 	}
 	n := reserve
 	if input.MaxTokens == nil {
-		n = min(512, a.engine.maxContext-len(ids))
+		n = a.defaultTokens
+		if n == 0 {
+			n = 65536
+		}
+		n = min(n, a.engine.maxContext-len(ids))
 	}
-	result, err := a.engine.generate(ctx, input.command(ids, n), onToken)
-	result.promptTokens = len(ids)
-	return result, err
+	if a.defaultSampling != nil {
+		a.defaultSampling.apply(input)
+	}
+	if a.defaultPenalties != nil {
+		a.defaultPenalties.apply(input)
+	}
+	return a.engine.generate(ctx, input.command(ids, n), onToken)
 }
 
 func (a *api) chatError(w http.ResponseWriter, stream *eventStream, ctx context.Context, err error) {
@@ -333,7 +540,7 @@ func (a *api) chatError(w http.ResponseWriter, stream *eventStream, ctx context.
 	} else if ctx.Err() != nil {
 		return
 	}
-	if errors.Is(err, errPromptTooLong) {
+	if errors.Is(err, errPromptTooLong) || errors.Is(err, errImageInput) {
 		sendError(w, http.StatusBadRequest, "invalid_request_error", err)
 		return
 	}
@@ -400,11 +607,15 @@ func (o *tokenOutput) accept(id int) (bool, error) {
 		return false, fmt.Errorf("engine generated token %d outside the vocabulary", id)
 	}
 	switch {
-	case id == o.tok.special["</think>"]:
+	case o.tok.isControl(id, "<think>") || o.tok.isControl(id, "<|content_thinking|>"):
+		stop, err := o.flush(true)
+		o.thinking = true
+		return stop, err
+	case o.tok.isControl(id, "</think>") || o.tok.isControl(id, "<|content_text|>"):
 		stop, err := o.flush(true)
 		o.thinking = false
 		return stop, err
-	case id == o.tok.eos || id == o.tok.special["<|im_end|>"]:
+	case id == o.tok.eos || o.tok.isControl(id, "<|im_end|>") || o.tok.isControl(id, "<|end_message|>"):
 		return o.flush(true)
 	case o.tok.control[id]:
 		return false, nil

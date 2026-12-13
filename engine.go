@@ -363,6 +363,11 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 					e.kill()
 					return result, fmt.Errorf("invalid completion event %q", line)
 				}
+				prompt, err := strconv.Atoi(fields[2])
+				if err != nil || prompt < 0 {
+					e.kill()
+					return result, fmt.Errorf("invalid prompt token count in %q", line)
+				}
 				e.lastCompletion.Store(parseCompletionMetrics(fields, n))
 				if pending != nil && requestErr == nil {
 					e.frequency.commit(pending)
@@ -372,7 +377,7 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 					finish = "length"
 				}
 				e.stalled.Store(false)
-				return generationResult{tokens: n, finish: finish}, requestErr
+				return generationResult{promptTokens: prompt, tokens: n, finish: finish}, requestErr
 			case "ERR":
 				e.stalled.Store(false)
 				log.Printf("strata-poly: %s", line)

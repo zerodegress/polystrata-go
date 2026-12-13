@@ -19,17 +19,24 @@ import (
 )
 
 type config struct {
-	AdaptiveVocab   bool         `json:"adaptive_vocab,omitempty"`
-	DataDir         string       `json:"data_dir,omitempty"`
-	Model           string       `json:"model_id"`
-	Listen          string       `json:"listen"`
-	Tokenizer       string       `json:"tokenizer_gguf,omitempty"`
-	ProgressTimeout int          `json:"progress_timeout_seconds,omitempty"`
-	StartTimeout    int          `json:"startup_timeout_seconds,omitempty"`
-	Engine          engineConfig `json:"engine"`
+	Vision           visionConfig `json:"vision,omitempty"`
+	family           string
+	DefaultPenalties *penaltyDefaults  `json:"default_penalties,omitempty"`
+	DefaultSampling  *samplingDefaults `json:"default_sampling,omitempty"`
+	DefaultTokens    int               `json:"max_tokens,omitempty"`
+	BodyLimit        int64             `json:"max_request_bytes,omitempty"`
+	AdaptiveVocab    bool              `json:"adaptive_vocab,omitempty"`
+	DataDir          string            `json:"data_dir,omitempty"`
+	Model            string            `json:"model_id"`
+	Listen           string            `json:"listen"`
+	Tokenizer        string            `json:"tokenizer_gguf,omitempty"`
+	ProgressTimeout  int               `json:"progress_timeout_seconds,omitempty"`
+	StartTimeout     int               `json:"startup_timeout_seconds,omitempty"`
+	Engine           engineConfig      `json:"engine"`
 }
 
-func loadConfig(path string) (config, error) {
+func loadConfig(path string) (config, error) { return readConfig(path, false) }
+func readConfig(path string, forLocalAI bool) (config, error) {
 	var c config
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -48,8 +55,21 @@ func loadConfig(path string) (config, error) {
 	if d.Decode(new(any)) != io.EOF {
 		return c, errors.New("expected one configuration object")
 	}
-	if c.Model == "" || c.Engine.Executable == "" {
+	if (!forLocalAI && c.Model == "") || c.Engine.Executable == "" {
 		return c, errors.New("model_id and engine.executable are required")
+	}
+	if c.DefaultPenalties != nil {
+		var req chatRequest
+		c.DefaultPenalties.apply(&req)
+		if req.RepeatPenalty != nil && *req.RepeatPenalty == 0 {
+			return c, errors.New("default_penalties: repeat_penalty must be positive")
+		}
+		if err := req.validateSampling(); err != nil {
+			return c, fmt.Errorf("default_penalties: %w", err)
+		}
+	}
+	if err := c.DefaultSampling.validate(false); err != nil {
+		return c, fmt.Errorf("default_sampling: %w", err)
 	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8080"
@@ -65,6 +85,12 @@ func loadConfig(path string) (config, error) {
 	if strings.ContainsRune(c.Engine.Executable, os.PathSeparator) || strings.ContainsAny(c.Engine.Executable, "/\\") {
 		c.Engine.Executable = resolve(c.Engine.Dir, c.Engine.Executable)
 	}
+	if c.Vision.MMProj != "" {
+		c.Vision.MMProj = resolve(c.Engine.Dir, c.Vision.MMProj)
+	}
+	if strings.ContainsRune(c.Vision.Executable, os.PathSeparator) {
+		c.Vision.Executable = resolve(c.Engine.Dir, c.Vision.Executable)
+	}
 	if c.Tokenizer != "" {
 		c.Tokenizer = resolve(filepath.Dir(path), c.Tokenizer)
 	} else {
@@ -74,8 +100,11 @@ func loadConfig(path string) (config, error) {
 			}
 		}
 	}
-	if c.Tokenizer == "" {
+	if !forLocalAI && c.Tokenizer == "" {
 		return c, errors.New("provide tokenizer_gguf or engine.args with --model PATH")
+	}
+	if c.DefaultTokens < 0 || c.BodyLimit < 0 {
+		return c, errors.New("invalid max_tokens or max_request_bytes")
 	}
 	if c.ProgressTimeout < 0 || c.ProgressTimeout > 86400 {
 		return c, errors.New("progress_timeout_seconds must be between 0 and 86400")
@@ -110,7 +139,7 @@ func run(path string, check bool) error {
 		return err
 	}
 	if check {
-		fmt.Printf("Qwen4 tokenizer loaded from %s (%d tokens)\n", c.Tokenizer, len(tok.pieces))
+		fmt.Printf("%s tokenizer loaded from %s (%d tokens)\n", m.pre, c.Tokenizer, len(tok.pieces))
 		return nil
 	}
 
@@ -121,29 +150,16 @@ func run(path string, check bool) error {
 	defer listener.Close()
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	startCtx, stop := context.WithTimeout(signals, time.Duration(c.StartTimeout)*time.Second)
-	engineCfg, lease := prepareOptimization(c, m)
-	if lease != nil {
-		// Keep the wrapper's copy through the final frequency flush. The
-		// engine holds its own copy while it can still save expert counts.
-		defer lease.Close()
-	}
-	e, err := startEngine(startCtx, engineCfg)
-	stop()
+	loaded, err := launch(signals, c, m, tok)
 	if err != nil {
 		return err
 	}
-	if engineCfg.frequency != nil {
-		flushFrequency := engineCfg.frequency.start()
-		defer flushFrequency()
-	}
-	defer e.close()
-	if c.ProgressTimeout > 0 {
-		e.progressTimeout = time.Duration(c.ProgressTimeout) * time.Second
-	}
+	defer loaded.close()
+	a := loaded.api
+	e := a.engine
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(errUnavailable)
-	a := &api{model: c.Model, engine: e, tok: tok}
+
 	srv := &http.Server{
 		Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
 		IdleTimeout: 90 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx },
@@ -155,7 +171,7 @@ func run(path string, check bool) error {
 	select {
 	case exitErr = <-served:
 	case <-e.done:
-		exitErr = fmt.Errorf("strata-poly exited: %v\n%s", e.waitErr, e.log.text())
+		exitErr = fmt.Errorf("%w: %v\n%s", errEngineExit, e.waitErr, e.log.text())
 	case <-signals.Done():
 	}
 	// Keep connected clients alive long enough for their handlers to report shutdown.
@@ -172,8 +188,23 @@ func run(path string, check bool) error {
 func main() {
 	path := flag.String("config", "config.json", "JSON service configuration")
 	check := flag.Bool("check-config", false, "check configuration and read the GGUF tokenizer")
+	address := flag.String("addr", "", "LocalAI gRPC loopback address")
 	flag.Parse()
-	if err := run(*path, *check); err != nil {
-		log.Fatal(err)
+	if *address != "" {
+		if err := serveBackend(*address, *path); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	for attempt := 0; ; attempt++ {
+		err := run(*path, *check)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, errEngineExit) || attempt >= 3 {
+			log.Fatal(err)
+		}
+		log.Printf("%v; restarting engine", err)
+		time.Sleep(time.Second << attempt)
 	}
 }

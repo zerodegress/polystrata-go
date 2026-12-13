@@ -1,3 +1,4 @@
 /config.local.json
+/config.*.local.json
 /polystrata-go
 /polystrata-go.exe

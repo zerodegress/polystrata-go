@@ -15,6 +15,7 @@ var errPromptTooLong = errors.New("prompt and generation budget exceed the model
 
 type tokenPair struct{ left, right string }
 type qwenTokenizer struct {
+	inkling       bool
 	plain         map[string]int
 	ranks         map[tokenPair]int
 	special       map[string]int
@@ -40,13 +41,14 @@ func byteAlphabet() map[rune]byte {
 }
 
 func newTokenizer(m tokenizerMetadata) (*qwenTokenizer, error) {
-	if m.architecture != "qwen4exp" || m.model != "gpt2" || m.pre != "qwen4" {
-		return nil, fmt.Errorf("expected Qwen4 GGUF (qwen4exp/gpt2/qwen4), got %q/%q/%q", m.architecture, m.model, m.pre)
+	inkling := (m.architecture == "inkling2" || m.architecture == "inkling2_loop") && m.pre == "inkling2"
+	if m.model != "gpt2" || !(inkling || m.architecture == "qwen4exp" && m.pre == "qwen4") {
+		return nil, fmt.Errorf("unsupported GGUF tokenizer %q/%q/%q", m.architecture, m.model, m.pre)
 	}
 	if len(m.tokens) == 0 || len(m.types) != len(m.tokens) || len(m.merges) == 0 || !m.hasEOS || int(m.eos) >= len(m.tokens) {
-		return nil, errors.New("incomplete Qwen4 tokenizer metadata")
+		return nil, errors.New("incomplete GGUF tokenizer metadata")
 	}
-	t := &qwenTokenizer{
+	t := &qwenTokenizer{inkling: inkling,
 		plain: make(map[string]int, len(m.tokens)), ranks: make(map[tokenPair]int, len(m.merges)),
 		special: make(map[string]int), pieces: make([]string, len(m.tokens)),
 		control: make([]bool, len(m.tokens)), types: m.types, eos: int(m.eos),
@@ -81,7 +83,11 @@ func newTokenizer(m tokenizerMetadata) (*qwenTokenizer, error) {
 			return nil, fmt.Errorf("tokenizer is missing byte %d", i)
 		}
 	}
-	for _, s := range []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>"} {
+	required := []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>"}
+	if inkling {
+		required = []string{"<|message_user|>", "<|message_system|>", "<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>"}
+	}
+	for _, s := range required {
 		if _, ok := t.special[s]; !ok {
 			return nil, fmt.Errorf("tokenizer is missing %s", s)
 		}
@@ -102,8 +108,10 @@ func newTokenizer(m tokenizerMetadata) (*qwenTokenizer, error) {
 // The final whitespace alternatives are handled below.
 var qwenPieces = regexp.MustCompile(`^(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|^[^\r\n\pL\pN]?[\pL\pM]+|^\pN|^ ?[^\pZ\x09-\x0d\x{85}\pL\pM\pN]+[\r\n]*|^[\pZ\x09-\x0d\x{85}]*[\r\n]+`)
 
-func nextPiece(s string) int {
-	if m := qwenPieces.FindStringIndex(s); m != nil {
+var inklingPieces = regexp.MustCompile(`^(?:[^\r\n\pL\pN]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\pM]*[\p{Ll}\p{Lm}\p{Lo}\pM]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\pL\pN]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\pM]+[\p{Ll}\p{Lm}\p{Lo}\pM]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\pN{1,3}| ?[^\pZ\x09-\x0d\x{85}\pL\pN]+[\r\n/]*|[\pZ\x09-\x0d\x{85}]*[\r\n]+)`)
+
+func splitPiece(s string, pattern *regexp.Regexp) int {
+	if m := pattern.FindStringIndex(s); m != nil {
 		return m[1]
 	}
 	last, end := 0, 0
@@ -237,7 +245,11 @@ func (t *qwenTokenizer) encodeText(ctx context.Context, out []int, s string, lim
 		if len(out) >= limit || (len(s)-1)/t.maxPieceBytes >= limit-len(out) {
 			return nil, errPromptTooLong
 		}
-		n := nextPiece(s)
+		pattern := qwenPieces
+		if t.inkling {
+			pattern = inklingPieces
+		}
+		n := splitPiece(s, pattern)
 		var err error
 		out, err = t.encodePiece(ctx, out, s[:n], limit)
 		if err != nil {
@@ -249,6 +261,10 @@ func (t *qwenTokenizer) encodeText(ctx context.Context, out []int, s string, lim
 }
 
 func (t *qwenTokenizer) prompt(ctx context.Context, messages []chatMessage, effort string, limit int) ([]int, error) {
+	return t.requestPrompt(ctx, &chatRequest{Messages: messages, Effort: effort}, limit)
+}
+func (t *qwenTokenizer) requestPrompt(ctx context.Context, r *chatRequest, limit int) ([]int, error) {
+	effort := r.Effort
 	var ids []int
 	var encodeErr error
 	addText := func(text string) {
@@ -264,14 +280,40 @@ func (t *qwenTokenizer) prompt(ctx context.Context, messages []chatMessage, effo
 			encodeErr = errPromptTooLong
 			return
 		}
-		ids = append(ids, t.special[token])
+		id, ok := t.special[token]
+		if !ok {
+			encodeErr = fmt.Errorf("missing tokenizer control %s", token)
+			return
+		}
+		ids = append(ids, id)
+	}
+	imageRows := func(p contentPart) {
+		token := "<|image_pad|>"
+		if t.inkling {
+			token = "<|unused_200054|>"
+		}
+		if p.rows <= 0 || p.rows > limit-len(ids) {
+			encodeErr = errPromptTooLong
+			return
+		}
+		for range p.rows {
+			addSpecial(token)
+		}
+		r.imagePad = t.special[token]
+	}
+	if t.inkling {
+		if err := inklingPrompt(r, addText, addSpecial, imageRows); err != nil {
+			return nil, err
+		}
+		return ids, encodeErr
 	}
 	// Content is byte-BPE encoded separately from template control tokens.
 	addSpecial("<|im_start|>")
 	addText("system\nReasoning effort is set to " + effort + ".")
+	r.renderTools(addText, addSpecial)
 	addSpecial("<|im_end|>")
 	addText("\n")
-	for _, m := range messages {
+	for _, m := range r.Messages {
 		if encodeErr != nil {
 			return nil, encodeErr
 		}
@@ -286,8 +328,31 @@ func (t *qwenTokenizer) prompt(ctx context.Context, messages []chatMessage, effo
 			addText(strings.TrimSpace(m.Reasoning))
 			addSpecial("</think>")
 			addText(strings.TrimSpace(m.Content))
+			for _, call := range m.ToolCalls {
+				call.Function.render(addText, addSpecial)
+			}
 		} else {
-			addText(role + "\n" + m.Content)
+			if len(m.parts) == 0 {
+				addText(role + "\n" + m.Content)
+			} else {
+				var text strings.Builder
+				text.WriteString(role + "\n")
+				for _, p := range m.parts {
+					if !p.image {
+						text.WriteString(p.text)
+						continue
+					}
+					addText(text.String())
+					text.Reset()
+					addSpecial("<|vision_start|>")
+					imageRows(p)
+					addSpecial("<|vision_end|>")
+				}
+				addText(text.String())
+			}
+			if role == "tool" {
+				addText("\n")
+			}
 		}
 		addSpecial("<|im_end|>")
 		addText("\n")
@@ -295,8 +360,12 @@ func (t *qwenTokenizer) prompt(ctx context.Context, messages []chatMessage, effo
 	addSpecial("<|im_start|>")
 	addText("assistant\n")
 	addSpecial("<think>")
-	if effort == "off" {
+	if effort == "off" || r.policy.forced != "" {
 		addSpecial("</think>")
+	}
+	if r.policy.forced != "" {
+		addSpecial(toolOpen)
+		addText("\n" + r.policy.forced)
 	}
 	return ids, encodeErr
 }

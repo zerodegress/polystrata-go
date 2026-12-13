@@ -213,6 +213,8 @@ func TestEngineChild(t *testing.T) {
 			// A token already en route must be discarded before the next request.
 			fmt.Println("T 88\nDONE 2 20 0 0 cancel")
 			cancelPending = false
+		case strings.HasPrefix(line, "GEN 3 "):
+			fmt.Println("T 258\nT 82\nT 259\nDONE 3 21 0 0 length")
 		case strings.HasPrefix(line, "GEN 2 ") && !cancelPending:
 			fmt.Println("T 79\nT 75\nDONE 2 20 0 0 length")
 		default:

@@ -1,6 +1,8 @@
 {
   "model_id": "qwen4-local",
   "listen": "127.0.0.1:8080",
+  "max_tokens": 65536,
+  "max_request_bytes": 8388608,
   "startup_timeout_seconds": 180,
   "progress_timeout_seconds": 300,
   "engine": {
