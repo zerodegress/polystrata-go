@@ -33,11 +33,25 @@ type engineConfig struct {
 	frequency    *tokenFrequency
 }
 
+type eventKind uint8
+
+const (
+	evLine eventKind = iota
+	evToken
+	evBadToken
+)
+
+type engineEvent struct {
+	kind eventKind
+	id   int
+	line string
+}
+
 type engine struct {
 	cmd             *exec.Cmd
 	in              *os.File
 	out             *os.File
-	lines           chan string
+	events          chan engineEvent
 	lifetime        chan struct{}
 	done            chan struct{}
 	lane            chan struct{}
@@ -56,23 +70,24 @@ type engine struct {
 
 type engineLog struct {
 	mu   sync.Mutex
-	tail string
+	tail []byte
 }
 
 func (l *engineLog) Write(b []byte) (int, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.tail += string(b)
+	l.tail = append(l.tail, b...)
 	if len(l.tail) > 4096 {
-		l.tail = l.tail[len(l.tail)-4096:]
+		n := copy(l.tail, l.tail[len(l.tail)-4096:])
+		l.tail = l.tail[:n]
 	}
+	l.mu.Unlock()
 	return os.Stderr.Write(b)
 }
 
 func (l *engineLog) text() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return strings.TrimSpace(l.tail)
+	return strings.TrimSpace(string(l.tail))
 }
 
 func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
@@ -110,7 +125,7 @@ func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
 	}
 
 	e := &engine{
-		cmd: cmd, frequency: cfg.frequency, in: in.(*os.File), out: out, lines: make(chan string, 128),
+		cmd: cmd, frequency: cfg.frequency, in: in.(*os.File), out: out, events: make(chan engineEvent, 128),
 		lifetime: make(chan struct{}), done: make(chan struct{}),
 		progressTimeout: defaultProgressTimeout, stopGrace: stopTimeout,
 		lane: make(chan struct{}, 1), queue: make(chan struct{}, 17), log: stderr,
@@ -128,13 +143,62 @@ func startEngine(ctx context.Context, cfg engineConfig) (*engine, error) {
 	return e, nil
 }
 
+func parseTokenBytes(b []byte) (int, bool) {
+	if len(b) < 3 || b[0] != 'T' || b[1] != ' ' {
+		return 0, false
+	}
+	i := 2
+	for i < len(b) && b[i] == ' ' {
+		i++
+	}
+	if i == len(b) {
+		return 0, false
+	}
+	neg := false
+	if b[i] == '-' {
+		neg = true
+		i++
+	}
+	if i == len(b) {
+		return 0, false
+	}
+	n := 0
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			for ; i < len(b); i++ {
+				if b[i] != ' ' && b[i] != '\r' {
+					return 0, false
+				}
+			}
+			break
+		}
+		n = n*10 + int(c-'0')
+	}
+	if neg {
+		n = -n
+	}
+	return n, true
+}
+
 func (e *engine) readLines() {
-	defer close(e.lines)
+	defer close(e.events)
 	s := bufio.NewScanner(e.out)
 	s.Buffer(make([]byte, 8192), 1<<20)
 	for s.Scan() {
+		b := s.Bytes()
+		var ev engineEvent
+		if len(b) >= 2 && b[0] == 'T' && (b[1] == ' ' || b[1] == '\t') {
+			if id, ok := parseTokenBytes(b); ok {
+				ev = engineEvent{kind: evToken, id: id}
+			} else {
+				ev = engineEvent{kind: evBadToken, line: string(b)}
+			}
+		} else {
+			ev = engineEvent{kind: evLine, line: string(b)}
+		}
 		select {
-		case e.lines <- s.Text():
+		case e.events <- ev:
 		case <-e.lifetime:
 			return
 		}
@@ -147,13 +211,14 @@ func (e *engine) waitReady(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case line, ok := <-e.lines:
+		case ev, ok := <-e.events:
 			if !ok {
 				if e.readErr != nil {
 					return e.readErr
 				}
 				return errors.New("engine closed stdout before READY")
 			}
+			line := ev.line
 			switch fields := strings.Fields(line); {
 			case len(fields) >= 3 && fields[0] == "READY" && fields[2] == "stop":
 				n, err := strconv.Atoi(fields[1])
@@ -196,6 +261,14 @@ func (e *engine) send(command string) error {
 		return err
 	}
 	_, err := io.WriteString(e.in, command)
+	return err
+}
+
+func (e *engine) sendBytes(command []byte) error {
+	if err := e.in.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	_, err := e.in.Write(command)
 	return err
 }
 
@@ -259,6 +332,10 @@ func (e *engine) acquire(ctx context.Context) error {
 
 // The caller owns the lane until DONE, ERR or engine termination.
 func (e *engine) generate(ctx context.Context, command string, onToken func(int) (bool, error)) (generationResult, error) {
+	return e.generateBytes(ctx, []byte(command), onToken)
+}
+
+func (e *engine) generateBytes(ctx context.Context, command []byte, onToken func(int) (bool, error)) (generationResult, error) {
 	var result generationResult
 	var pending map[int]uint64
 	if e.frequency != nil {
@@ -267,7 +344,7 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if err := e.send(command); err != nil {
+	if err := e.sendBytes(command); err != nil {
 		e.kill()
 		return result, fmt.Errorf("send GEN: %w", err)
 	}
@@ -275,6 +352,15 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 	progress := time.NewTimer(e.progressTimeout)
 	defer progress.Stop()
 	progressDeadline := progress.C
+	lastReset := time.Now()
+	resetEvery := min(time.Second, e.progressTimeout/4)
+	resetProgress := func() {
+		now := time.Now()
+		if now.Sub(lastReset) >= resetEvery {
+			progress.Reset(e.progressTimeout)
+			lastReset = now
+		}
+	}
 	prefilled := -1
 	requestDone := ctx.Done()
 	var stopDeadline <-chan time.Time
@@ -314,11 +400,34 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 		case <-stopDeadline:
 			e.kill()
 			return result, errors.Join(requestErr, errors.New("strata-poly did not finish after STOP"))
-		case line, ok := <-e.lines:
+		case ev, ok := <-e.events:
 			if !ok {
 				e.kill()
 				return result, errors.Join(requestErr, errUnavailable, e.readErr)
 			}
+			switch ev.kind {
+			case evToken:
+				if stopTimer != nil {
+					continue
+				}
+				resetProgress()
+				if pending != nil {
+					e.frequency.track(pending, ev.id)
+				}
+				if stopped, err := onToken(ev.id); stopped || err != nil {
+					if err := stop(err); err != nil {
+						return result, err
+					}
+				}
+				continue
+			case evBadToken:
+				if stopTimer != nil {
+					continue
+				}
+				e.kill()
+				return result, fmt.Errorf("invalid token event %q", ev.line)
+			}
+			line := ev.line
 			fields := strings.Fields(line)
 			if len(fields) == 0 {
 				continue
@@ -328,29 +437,7 @@ func (e *engine) generate(ctx context.Context, command string, onToken func(int)
 				if len(fields) >= 2 && stopTimer == nil {
 					if n, err := strconv.Atoi(fields[1]); err == nil && n > prefilled {
 						prefilled = n
-						progress.Reset(e.progressTimeout)
-					}
-				}
-			case "T":
-				if stopTimer != nil {
-					continue
-				}
-				if len(fields) != 2 {
-					e.kill()
-					return result, fmt.Errorf("invalid token event %q", line)
-				}
-				id, err := strconv.Atoi(fields[1])
-				if err != nil {
-					e.kill()
-					return result, fmt.Errorf("invalid token event %q", line)
-				}
-				progress.Reset(e.progressTimeout)
-				if pending != nil {
-					e.frequency.track(pending, id)
-				}
-				if stopped, err := onToken(id); stopped || err != nil {
-					if err := stop(err); err != nil {
-						return result, err
+						resetProgress()
 					}
 				}
 			case "DONE":

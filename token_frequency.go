@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -80,6 +81,76 @@ func (f *tokenFrequency) start() func() {
 		close(stop)
 		<-done
 	}
+}
+
+func (f *tokenFrequency) total() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var sum uint64
+	for _, c := range f.counts {
+		sum += c
+	}
+	return sum
+}
+
+// buildAdaptiveDraft extends base (if valid) with the most frequent non-control
+// tokens observed in f until 99% of observed occurrences are covered.
+func (f *tokenFrequency) buildAdaptiveDraft(base []byte) []byte {
+	f.mu.Lock()
+	counts := slices.Clone(f.counts)
+	f.mu.Unlock()
+
+	vocab := len(counts)
+	seen := make([]bool, vocab)
+	var out []byte
+	if validDraft(base, vocab) {
+		out = append(out, base...)
+		for i := 0; i < len(base); i += 4 {
+			seen[binary.LittleEndian.Uint32(base[i:])] = true
+		}
+	}
+	type item struct {
+		id    int
+		count uint64
+	}
+	var total uint64
+	var candidates []item
+	for id, c := range counts {
+		if c == 0 || f.types[id] == 3 || f.types[id] == 4 {
+			continue
+		}
+		total += c
+		if !seen[id] {
+			candidates = append(candidates, item{id: id, count: c})
+		}
+	}
+	if total == 0 || len(candidates) == 0 {
+		return out
+	}
+	slices.SortFunc(candidates, func(a, b item) int {
+		if a.count != b.count {
+			if a.count > b.count {
+				return -1
+			}
+			return 1
+		}
+		return a.id - b.id
+	})
+	var covered uint64
+	for id, c := range counts {
+		if seen[id] {
+			covered += c
+		}
+	}
+	target := uint64(float64(total) * 0.99)
+	for _, cand := range candidates {
+		if covered >= target {
+			break
+		}
+		out = binary.LittleEndian.AppendUint32(out, uint32(cand.id))
+		covered += cand.count
+	}
+	return out
 }
 
 func (f *tokenFrequency) flush() {

@@ -132,10 +132,6 @@ func (b *backend) TokenizeString(ctx context.Context, o *pb.PredictOptions) (*pb
 	if err != nil {
 		return nil, err
 	}
-	if err = a.engine.admit(); err != nil {
-		return nil, status.Error(codes.ResourceExhausted, err.Error())
-	}
-	defer func() { <-a.engine.queue }()
 	ids, err := a.tok.encodeText(ctx, nil, o.Prompt, a.engine.maxContext)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())

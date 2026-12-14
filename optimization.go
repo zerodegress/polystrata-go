@@ -168,7 +168,7 @@ func hashModelSample(h io.Writer, path string, sampleSize int64) error {
 	return nil
 }
 
-func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *os.File) {
+func prepareOptimization(c config, tokenizer tokenizerMetadata, tok ...*qwenTokenizer) (engineConfig, *os.File) {
 	cfg := c.Engine
 	model := lastEngineValue(cfg.Args, "--model")
 	profile := !hasEngineOption(cfg.Args, "--expert-profile")
@@ -249,11 +249,31 @@ func prepareOptimization(c config, tokenizer tokenizerMetadata) (engineConfig, *
 	if draft {
 		target := filepath.Join(state, draftName)
 		validate := func(data []byte) bool { return validDraft(data, len(m.tokens)) }
-		if seedOptimization(model, target, int64(len(m.tokens))*4, validate, "draft_vocab.bin", draftName) {
+		hasSeed := seedOptimization(model, target, int64(len(m.tokens))*4, validate, "draft_vocab.bin", draftName)
+		if cfg.frequency != nil && cfg.frequency.total() >= 1000 {
+			var base []byte
+			if hasSeed {
+				base, _ = readSidecar(target, int64(len(m.tokens))*4)
+			} else if tokenizerID == englishSeedTokenizer {
+				base = englishDraftSeed
+			}
+			if adaptive := cfg.frequency.buildAdaptiveDraft(base); validDraft(adaptive, len(m.tokens)) {
+				if err := writeOptimizationFile(target, adaptive); err != nil {
+					log.Printf("write adaptive draft vocabulary: %v", err)
+				} else {
+					hasSeed = true
+				}
+			}
+		}
+		if hasSeed {
 			cfg.Args = append(cfg.Args, "--draft-vocab-file", target)
 			log.Printf("using draft vocabulary at %s", target)
 		} else {
-			target, err := cachedDraftVocabulary(dir, tokenizerID, m)
+			var built *qwenTokenizer
+			if len(tok) > 0 {
+				built = tok[0]
+			}
+			target, err := cachedDraftVocabulary(dir, tokenizerID, m, built)
 			if err != nil {
 				log.Printf("generate base draft vocabulary: %v", err)
 			} else if target != "" {

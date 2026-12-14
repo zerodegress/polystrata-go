@@ -138,7 +138,7 @@ func (o *inklingOutput) accept(id int) (bool, error) {
 		return o.text.accept(id)
 	}
 	switch {
-	case t.isControl(id, "<|end_message|>") && o.capturing:
+	case id == t.controls.endMessage && o.capturing:
 		var call struct {
 			Name string
 			Args json.RawMessage
@@ -172,11 +172,11 @@ func (o *inklingOutput) accept(id int) (bool, error) {
 		}
 		o.body.WriteString(t.pieces[id])
 		return false, nil
-	case t.isControl(id, "<|message_model|>"):
+	case id == t.controls.messageModel:
 		o.header = true
 		o.name.Reset()
 		return o.text.flush(true)
-	case t.isControl(id, "<|content_invoke_tool_json|>"):
+	case id == t.controls.invokeToolJSON:
 		o.header = false
 		o.capturing = true
 		return false, nil

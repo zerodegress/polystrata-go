@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,7 +24,7 @@ type loadedModel struct {
 func launch(ctx context.Context, c config, m tokenizerMetadata, tok *qwenTokenizer) (*loadedModel, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.StartTimeout)*time.Second)
 	defer cancel()
-	cfg, lease := prepareOptimization(c, m)
+	cfg, lease := prepareOptimization(c, m, tok)
 	e, err := startEngine(ctx, cfg)
 	if err != nil {
 		if lease != nil {
@@ -46,6 +47,7 @@ func launch(ctx context.Context, c config, m tokenizerMetadata, tok *qwenTokeniz
 }
 
 func (m *loadedModel) close() {
+	m.api.visionEnc.close()
 	m.api.engine.close()
 	if m.flush != nil {
 		m.flush()
@@ -70,7 +72,7 @@ func (m *chatMessage) UnmarshalJSON(data []byte) error {
 		Name    string          `json:"name"`
 	}
 	raw.plain = (*plain)(m)
-	d := json.NewDecoder(strings.NewReader(string(data)))
+	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&raw); err != nil {
 		return err
@@ -107,16 +109,13 @@ func (m *chatMessage) UnmarshalJSON(data []byte) error {
 
 func (t *qwenTokenizer) decodeIDs(ids []int) (string, error) {
 	var b strings.Builder
-	special := map[int]string{}
-	for name, id := range t.special {
-		special[id] = name
-	}
+	b.Grow(len(ids) * 4)
 	for _, id := range ids {
 		if id < 0 || id >= len(t.pieces) {
 			return "", errors.New("token ID outside vocabulary")
 		}
 		if t.control[id] {
-			b.WriteString(special[id])
+			b.WriteString(t.names[id])
 		} else {
 			b.WriteString(t.pieces[id])
 		}
@@ -134,7 +133,6 @@ func (a *api) tokenize(w http.ResponseWriter, r *http.Request) {
 	if !a.readTokenRequest(w, r, &req) {
 		return
 	}
-	defer func() { <-a.engine.queue }()
 	ids, err := a.tok.encodeText(r.Context(), []int{}, req.Content, a.engine.maxContext)
 	if err != nil {
 		sendError(w, 400, "invalid_request_error", err)
@@ -149,7 +147,6 @@ func (a *api) detokenize(w http.ResponseWriter, r *http.Request) {
 	if !a.readTokenRequest(w, r, &req) {
 		return
 	}
-	defer func() { <-a.engine.queue }()
 	text, err := a.tok.decodeIDs(req.Tokens)
 	if err != nil {
 		sendError(w, 400, "invalid_request_error", err)
@@ -158,10 +155,6 @@ func (a *api) detokenize(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"content": text})
 }
 func (a *api) readTokenRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if err := a.engine.admit(); err != nil {
-		sendError(w, 429, "engine_error", err)
-		return false
-	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, a.requestLimit()))
 	d.DisallowUnknownFields()
 	err := d.Decode(dst)
@@ -169,7 +162,6 @@ func (a *api) readTokenRequest(w http.ResponseWriter, r *http.Request, dst any) 
 		err = errors.New("expected one JSON object")
 	}
 	if err != nil {
-		<-a.engine.queue
 		sendError(w, 400, "invalid_request_error", err)
 		return false
 	}

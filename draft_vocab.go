@@ -81,7 +81,7 @@ func buildDraftVocabulary(tok *qwenTokenizer, seed []byte) []byte {
 	return out
 }
 
-func cachedDraftVocabulary(root, id string, m tokenizerMetadata) (string, error) {
+func cachedDraftVocabulary(root, id string, m tokenizerMetadata, existing ...*qwenTokenizer) (string, error) {
 	if id != englishSeedTokenizer {
 		// The seed is an ordered list of IDs for a particular tokenizer.
 		return "", nil
@@ -91,9 +91,16 @@ func cachedDraftVocabulary(root, id string, m tokenizerMetadata) (string, error)
 	if data, err := readSidecar(path, int64(len(m.tokens))*4); err == nil && validDraft(data, len(m.tokens)) {
 		return path, nil
 	}
-	tok, err := newTokenizer(m)
-	if err != nil {
-		return "", err
+	var tok *qwenTokenizer
+	if len(existing) > 0 {
+		tok = existing[0]
+	}
+	if tok == nil {
+		var err error
+		tok, err = newTokenizer(m)
+		if err != nil {
+			return "", err
+		}
 	}
 	if !validDraft(englishDraftSeed, len(tok.pieces)) {
 		return "", fmt.Errorf("invalid embedded English draft seed")

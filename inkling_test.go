@@ -42,6 +42,7 @@ func TestInklingNativeBlocks(t *testing.T) {
 		tok.pieces = append(tok.pieces, "")
 		tok.control = append(tok.control, true)
 	}
+	tok.indexSpecial()
 	var content, reason strings.Builder
 	sink := &tokenOutput{tok: tok, emit: func(s string, thinking bool) error {
 		if thinking {

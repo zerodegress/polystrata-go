@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,11 @@ import (
 
 const toolOpen = "<tool_call>"
 const toolClose = "</tool_call>"
+
+var (
+	toolOpenBytes  = []byte(toolOpen)
+	toolCloseBytes = []byte(toolClose)
+)
 
 type toolDefinition struct {
 	Type     string `json:"type"`
@@ -41,11 +47,27 @@ type toolDelta struct {
 	toolCall
 }
 
+type typeMask uint8
+
+const (
+	typeAny typeMask = 1 << iota
+	typeString
+	typeArray
+	typeObject
+	typeBoolean
+	typeNull
+	typeNumber
+	typeInteger
+)
+
+type toolProperty struct {
+	Type json.RawMessage `json:"type"`
+	mask typeMask
+}
+
 type toolSchema struct {
-	Properties map[string]struct {
-		Type json.RawMessage `json:"type"`
-	} `json:"properties"`
-	Required []string `json:"required"`
+	Properties map[string]toolProperty `json:"properties"`
+	Required   []string                `json:"required"`
 }
 
 type toolPolicy struct {
@@ -66,7 +88,7 @@ func (r *chatRequest) validateTools() error {
 					Name string `json:"name"`
 				} `json:"function"`
 			}
-			d := json.NewDecoder(strings.NewReader(string(r.ToolChoice)))
+			d := json.NewDecoder(bytes.NewReader(r.ToolChoice))
 			d.DisallowUnknownFields()
 			if d.Decode(&selected) != nil || selected.Type != "function" || !validFunction.MatchString(selected.Function.Name) {
 				return errors.New("invalid named tool_choice")
@@ -91,6 +113,10 @@ func (r *chatRequest) validateTools() error {
 		var schema toolSchema
 		if len(f.Parameters) > 0 && json.Unmarshal(f.Parameters, &schema) != nil {
 			return fmt.Errorf("invalid schema for %q", f.Name)
+		}
+		for k, prop := range schema.Properties {
+			prop.mask = parseTypeMask(prop.Type)
+			schema.Properties[k] = prop
 		}
 		if choice != "none" && (named == "" || named == f.Name) {
 			p.allowed[f.Name] = schema
@@ -251,8 +277,12 @@ func parseCall(body string, allowed map[string]toolSchema) (functionCall, error)
 				return malformed("missing </parameter> closing tag")
 			}
 			value = strings.TrimSuffix(strings.TrimPrefix(value, "\n"), "\n")
-			kind := allowed[name].Properties[key].Type
-			if acceptsType(kind, "string") && len(kind) > 0 || !json.Valid([]byte(value)) {
+			prop := allowed[name].Properties[key]
+			mask := prop.mask
+			if mask == 0 && len(prop.Type) > 0 {
+				mask = parseTypeMask(prop.Type)
+			}
+			if (len(prop.Type) > 0 && mask&typeString != 0) || !json.Valid([]byte(value)) {
 				args[key], _ = json.Marshal(value)
 			} else {
 				args[key] = json.RawMessage(value)
@@ -273,8 +303,8 @@ func validateFunction(name string, args map[string]json.RawMessage, allowed map[
 		}
 	}
 	for key, v := range args {
-		kind := schema.Properties[key].Type
-		if !matchesType(kind, v) {
+		prop := schema.Properties[key]
+		if !matchesType(prop.Type, prop.mask, v) {
 			return functionCall{}, fmt.Errorf("invalid type for tool argument %q", key)
 		}
 	}
@@ -289,11 +319,12 @@ type toolOutput struct {
 	policy    toolPolicy
 	prefix    string
 	calls     []toolCall
-	pending   string
+	pending   []byte
 	capturing bool
 	body      strings.Builder
 	inline    bool
-	line      string
+	line      [3]byte
+	lineLen   int
 	fence     string
 }
 
@@ -303,27 +334,29 @@ func (o *toolOutput) accept(id int) (bool, error) {
 		return o.text.accept(id)
 	}
 	switch id {
-	case t.special[toolOpen]:
-		o.pending += toolOpen
-	case t.special[toolClose]:
-		o.pending += toolClose
+	case t.controls.toolOpen:
+		o.pending = append(o.pending, toolOpenBytes...)
+	case t.controls.toolClose:
+		o.pending = append(o.pending, toolCloseBytes...)
 	default:
 		if t.control[id] {
 			return o.text.accept(id)
 		}
-		o.pending += t.pieces[id]
+		o.pending = append(o.pending, t.pieces[id]...)
 	}
-	for o.pending != "" {
+	for len(o.pending) > 0 {
 		if o.capturing {
-			i := strings.Index(o.pending, toolClose)
+			i := bytes.Index(o.pending, toolCloseBytes)
 			if i < 0 {
-				n := max(0, len(o.pending)-len(toolClose)+1)
-				o.body.WriteString(o.pending[:n])
-				o.pending = o.pending[n:]
+				n := max(0, len(o.pending)-len(toolCloseBytes)+1)
+				o.body.Write(o.pending[:n])
+				rem := copy(o.pending, o.pending[n:])
+				o.pending = o.pending[:rem]
 				break
 			}
-			o.body.WriteString(o.pending[:i])
-			o.pending = o.pending[i+len(toolClose):]
+			o.body.Write(o.pending[:i])
+			rem := copy(o.pending, o.pending[i+len(toolCloseBytes):])
+			o.pending = o.pending[:rem]
 			// A closing marker inside a parameter or JSON string is data.
 			body := strings.TrimSpace(o.body.String())
 			if strings.HasPrefix(body, "<function=") && !strings.HasSuffix(body, "</function>") || strings.HasPrefix(body, "{") && !strings.HasSuffix(body, "}") {
@@ -337,41 +370,53 @@ func (o *toolOutput) accept(id int) (bool, error) {
 			o.calls = append(o.calls, toolCall{ID: fmt.Sprintf("call_%s_%d", o.prefix, len(o.calls)), Type: "function", Function: fn})
 			o.body.Reset()
 			o.capturing = false
-			o.line = ""
+			o.lineLen = 0
 			if o.policy.single {
-				o.pending = ""
+				o.pending = o.pending[:0]
 				return true, nil
 			}
 			continue
 		}
 		if !o.inline && o.fence == "" {
-			if after, ok := strings.CutPrefix(o.pending, toolOpen); ok {
+			if bytes.HasPrefix(o.pending, toolOpenBytes) {
 				if stop, err := o.text.flush(true); stop || err != nil {
 					return stop, err
 				}
-				o.pending = after
+				rem := copy(o.pending, o.pending[len(toolOpenBytes):])
+				o.pending = o.pending[:rem]
 				o.capturing = true
 				continue
 			}
-			if strings.HasPrefix(toolOpen, o.pending) {
+			if len(o.pending) < len(toolOpenBytes) && bytes.HasPrefix(toolOpenBytes, o.pending) {
 				break
+			}
+			if o.lineLen == 3 {
+				if i := bytes.IndexAny(o.pending, "<`\n"); i > 0 {
+					o.text.pending = append(o.text.pending, o.pending[:i]...)
+					rem := copy(o.pending, o.pending[i:])
+					o.pending = o.pending[:rem]
+					continue
+				}
 			}
 		}
 		b := o.pending[0]
-		o.pending = o.pending[1:]
+		rem := copy(o.pending, o.pending[1:])
+		o.pending = o.pending[:rem]
 		if b == '\x60' && o.fence == "" {
 			o.inline = !o.inline
 		}
 		if b == '\n' {
 			o.inline = false
-			o.line = ""
-		} else if len(o.line) < 3 && (o.line != "" || (b != ' ' && b != '\t')) {
-			o.line += string(b)
-			if o.line == "```" || o.line == "~~~" {
-				if o.fence == o.line {
+			o.lineLen = 0
+		} else if o.lineLen < 3 && (o.lineLen > 0 || (b != ' ' && b != '\t')) {
+			o.line[o.lineLen] = b
+			o.lineLen++
+			if o.lineLen == 3 && (o.line == [3]byte{'`', '`', '`'} || o.line == [3]byte{'~', '~', '~'}) {
+				line := string(o.line[:])
+				if o.fence == line {
 					o.fence = ""
 				} else if o.fence == "" {
-					o.fence = o.line
+					o.fence = line
 				}
 			}
 		}
@@ -381,9 +426,9 @@ func (o *toolOutput) accept(id int) (bool, error) {
 }
 
 func (o *toolOutput) finish(reason string) (string, error) {
-	if reason == "length" && len(o.calls) > 0 && o.pending != "" {
+	if reason == "length" && len(o.calls) > 0 && len(o.pending) > 0 {
 		o.calls = nil
-		o.pending = ""
+		o.pending = o.pending[:0]
 	}
 	if o.capturing {
 		if reason != "length" {
@@ -419,6 +464,46 @@ func cutParameter(s string) (string, string, bool) {
 	return "", "", false
 }
 
+func parseTypeMask(raw json.RawMessage) typeMask {
+	if len(raw) == 0 {
+		return typeAny
+	}
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return typeBit(one)
+	}
+	var many []string
+	if json.Unmarshal(raw, &many) == nil {
+		var m typeMask
+		for _, s := range many {
+			m |= typeBit(s)
+		}
+		return m
+	}
+	return 0
+}
+
+func typeBit(s string) typeMask {
+	switch s {
+	case "string":
+		return typeString
+	case "array":
+		return typeArray
+	case "object":
+		return typeObject
+	case "boolean":
+		return typeBoolean
+	case "null":
+		return typeNull
+	case "number":
+		return typeNumber
+	case "integer":
+		return typeInteger
+	default:
+		return 0
+	}
+}
+
 func acceptsType(raw json.RawMessage, want string) bool {
 	if len(raw) == 0 {
 		return true
@@ -431,23 +516,32 @@ func acceptsType(raw json.RawMessage, want string) bool {
 	return json.Unmarshal(raw, &many) == nil && slices.Contains(many, want)
 }
 
-func matchesType(raw, value json.RawMessage) bool {
-	if len(raw) == 0 {
+func matchesType(raw json.RawMessage, mask typeMask, value json.RawMessage) bool {
+	if mask == 0 {
+		if len(raw) == 0 {
+			return true
+		}
+		mask = parseTypeMask(raw)
+	}
+	if mask&typeAny != 0 {
 		return true
 	}
 	switch value[0] {
 	case '"':
-		return acceptsType(raw, "string")
+		return mask&typeString != 0
 	case '[':
-		return acceptsType(raw, "array")
+		return mask&typeArray != 0
 	case '{':
-		return acceptsType(raw, "object")
+		return mask&typeObject != 0
 	case 't', 'f':
-		return acceptsType(raw, "boolean")
+		return mask&typeBoolean != 0
 	case 'n':
-		return acceptsType(raw, "null")
+		return mask&typeNull != 0
 	default:
+		if mask&typeNumber != 0 {
+			return true
+		}
 		_, err := strconv.ParseInt(string(value), 10, 64)
-		return acceptsType(raw, "number") || err == nil && acceptsType(raw, "integer")
+		return err == nil && mask&typeInteger != 0
 	}
 }

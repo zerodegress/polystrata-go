@@ -14,6 +14,7 @@ func toolTokenizer(t *testing.T) *qwenTokenizer {
 		tok.pieces = append(tok.pieces, "")
 		tok.control = append(tok.control, true)
 	}
+	tok.indexSpecial()
 	return tok
 }
 

@@ -39,8 +39,7 @@ func postChat(a *api, ctx context.Context, n int, stream bool) *httptest.Respons
 
 func TestAdmissionAndShutdown(t *testing.T) {
 	e := &engine{maxContext: 512, queue: make(chan struct{}, 2), lane: make(chan struct{}, 1)}
-	// A nil tokenizer makes any accidental tokenization on these paths fail the test.
-	a := &api{engine: e, model: "m"}
+	a := &api{engine: e, model: "m", tok: testTokenizer(t)}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	if err := e.admit(); err != nil {

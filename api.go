@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -261,51 +262,67 @@ func (r *chatRequest) sampling() []samplingParam {
 }
 
 func (r *chatRequest) command(ids []int, n int) string {
-	var b strings.Builder
+	return string(r.commandBytes(ids, n))
+}
+
+func (r *chatRequest) commandBytes(ids []int, n int) []byte {
+	buf := make([]byte, 0, len(ids)*7+128)
 	if r.pictureFile != "" {
-		fmt.Fprintf(&b, "GENI %d image_pad=%d", n, r.imagePad)
+		buf = append(buf, "GENI "...)
+		buf = strconv.AppendInt(buf, int64(n), 10)
+		buf = append(buf, " image_pad="...)
+		buf = strconv.AppendInt(buf, int64(r.imagePad), 10)
 	} else {
-		fmt.Fprintf(&b, "GEN %d", n)
+		buf = append(buf, "GEN "...)
+		buf = strconv.AppendInt(buf, int64(n), 10)
 	}
 	for _, param := range r.sampling() {
 		if param.value != nil {
-			fmt.Fprintf(&b, " %s=%s", param.native, strconv.FormatFloat(*param.value, 'g', -1, 64))
+			buf = append(buf, ' ')
+			buf = append(buf, param.native...)
+			buf = append(buf, '=')
+			buf = strconv.AppendFloat(buf, *param.value, 'g', -1, 64)
 		}
 	}
 	if r.TopK != nil {
-		fmt.Fprintf(&b, " top_k=%d", *r.TopK)
+		buf = append(buf, " top_k="...)
+		buf = strconv.AppendInt(buf, int64(*r.TopK), 10)
 	}
 	if len(r.Bias) > 0 {
-		b.WriteString(" logit_bias=")
+		buf = append(buf, " logit_bias="...)
 		for i, id := range slices.Sorted(maps.Keys(r.Bias)) {
 			if i > 0 {
-				b.WriteByte(',')
+				buf = append(buf, ',')
 			}
-			fmt.Fprintf(&b, "%d:%g", id, r.Bias[id])
+			buf = strconv.AppendInt(buf, int64(id), 10)
+			buf = append(buf, ':')
+			buf = strconv.AppendFloat(buf, r.Bias[id], 'g', -1, 64)
 		}
 	}
 	if r.LastN != nil {
-		fmt.Fprintf(&b, " penalty_last_n=%d", *r.LastN)
+		buf = append(buf, " penalty_last_n="...)
+		buf = strconv.AppendInt(buf, int64(*r.LastN), 10)
 	} else if (r.RepeatPenalty != nil && *r.RepeatPenalty != 1) || (r.FrequencyPenalty != nil && *r.FrequencyPenalty != 0) ||
 		(r.PresencePenalty != nil && *r.PresencePenalty != 0) {
-		b.WriteString(" penalty_last_n=64")
+		buf = append(buf, " penalty_last_n=64"...)
 	}
 	if r.Seed != nil {
-		fmt.Fprintf(&b, " seed=%d", *r.Seed)
+		buf = append(buf, " seed="...)
+		buf = strconv.AppendUint(buf, *r.Seed, 10)
 	}
 	if r.pictureFile != "" {
-		b.WriteByte(' ')
-		b.WriteString(r.pictureFile)
+		buf = append(buf, ' ')
+		buf = append(buf, r.pictureFile...)
 	}
-	b.WriteByte(' ')
+	buf = append(buf, ' ')
 	for i, id := range ids {
 		if i > 0 {
-			b.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		b.WriteString(strconv.Itoa(id))
+		buf = strconv.AppendInt(buf, int64(id), 10)
 	}
-	b.WriteByte('\n')
-	return b.String()
+	buf = append(buf, '\n')
+	return buf
 }
 
 type usage struct {
@@ -347,6 +364,20 @@ type api struct {
 	engine           *engine
 	tok              *qwenTokenizer
 	nextID           atomic.Uint64
+	prepOnce         sync.Once
+	prepSem          chan struct{}
+	visionOnce       sync.Once
+	visionEnc        *visionEncoder
+}
+
+func (a *api) acquirePrep(ctx context.Context) error {
+	a.prepOnce.Do(func() { a.prepSem = make(chan struct{}, 2) })
+	select {
+	case a.prepSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (a *api) routes() http.Handler {
@@ -419,12 +450,7 @@ func (a *api) chat(w http.ResponseWriter, req *http.Request) {
 			if err := stream.start(r); err != nil {
 				return err
 			}
-			delta := &chunkDelta{Content: text}
-			if thinking {
-				delta = &chunkDelta{Reasoning: text}
-			}
-			r.Choices = []chatChoice{{Delta: delta}}
-			return stream.send(r)
+			return stream.sendDelta(text, thinking)
 		}
 		if thinking {
 			reasoning.WriteString(text)
@@ -493,16 +519,16 @@ func (a *api) complete(ctx context.Context, input *chatRequest, id string, write
 }
 
 func (a *api) infer(ctx context.Context, input *chatRequest, onToken func(int) (bool, error)) (generationResult, error) {
-	if err := a.engine.acquire(ctx); err != nil {
+	if err := a.acquirePrep(ctx); err != nil {
 		return generationResult{}, err
 	}
-	defer func() { <-a.engine.lane }()
 	reserve := 1
 	if input.MaxTokens != nil {
 		reserve = *input.MaxTokens
 	}
 	cleanup, err := a.encodeImages(ctx, input, a.engine.maxContext-reserve)
 	if err != nil {
+		<-a.prepSem
 		return generationResult{}, err
 	}
 	defer cleanup()
@@ -513,6 +539,7 @@ func (a *api) infer(ctx context.Context, input *chatRequest, onToken func(int) (
 		ids, err = a.tok.requestPrompt(ctx, input, a.engine.maxContext-reserve)
 	}
 	if err != nil {
+		<-a.prepSem
 		return generationResult{}, err
 	}
 	n := reserve
@@ -529,7 +556,14 @@ func (a *api) infer(ctx context.Context, input *chatRequest, onToken func(int) (
 	if a.defaultPenalties != nil {
 		a.defaultPenalties.apply(input)
 	}
-	return a.engine.generate(ctx, input.command(ids, n), onToken)
+	cmd := input.commandBytes(ids, n)
+	<-a.prepSem
+
+	if err := a.engine.acquire(ctx); err != nil {
+		return generationResult{}, err
+	}
+	defer func() { <-a.engine.lane }()
+	return a.engine.generateBytes(ctx, cmd, onToken)
 }
 
 func (a *api) chatError(w http.ResponseWriter, stream *eventStream, ctx context.Context, err error) {
@@ -560,9 +594,12 @@ func (a *api) chatError(w http.ResponseWriter, stream *eventStream, ctx context.
 }
 
 type eventStream struct {
-	w       http.ResponseWriter
-	control *http.ResponseController
-	started bool
+	w            http.ResponseWriter
+	control      *http.ResponseController
+	started      bool
+	prefix       []byte
+	buf          bytes.Buffer
+	lastDeadline time.Time
 }
 
 func (s *eventStream) start(r response) error {
@@ -572,8 +609,35 @@ func (s *eventStream) start(r response) error {
 	s.started = true
 	s.w.Header().Set("Content-Type", "text/event-stream")
 	s.w.Header().Set("Cache-Control", "no-cache")
+	var p bytes.Buffer
+	p.WriteString(`data: {"id":`)
+	enc := json.NewEncoder(&p)
+	_ = enc.Encode(r.ID)
+	p.Truncate(p.Len() - 1)
+	p.WriteString(`,"object":"chat.completion.chunk","created":`)
+	p.WriteString(strconv.FormatInt(r.Created, 10))
+	p.WriteString(`,"model":`)
+	_ = enc.Encode(r.Model)
+	p.Truncate(p.Len() - 1)
+	p.WriteString(`,"choices":[{"index":0,"delta":{"`)
+	s.prefix = p.Bytes()
 	r.Choices = []chatChoice{{Delta: &chunkDelta{Role: "assistant"}}}
 	return s.send(r)
+}
+
+func (s *eventStream) sendDelta(text string, thinking bool) error {
+	s.buf.Reset()
+	s.buf.Write(s.prefix)
+	if thinking {
+		s.buf.WriteString(`reasoning_content":`)
+	} else {
+		s.buf.WriteString(`content":`)
+	}
+	enc := json.NewEncoder(&s.buf)
+	_ = enc.Encode(text)
+	s.buf.Truncate(s.buf.Len() - 1)
+	s.buf.WriteString("}}]}\n\n")
+	return s.writeRaw(s.buf.Bytes())
 }
 
 func (s *eventStream) send(data any) error {
@@ -585,39 +649,53 @@ func (s *eventStream) send(data any) error {
 }
 
 func (s *eventStream) write(b []byte) error {
-	_ = s.control.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	defer s.control.SetWriteDeadline(time.Time{})
-	if _, err := fmt.Fprintf(s.w, "data: %s\n\n", b); err != nil {
+	s.buf.Reset()
+	s.buf.WriteString("data: ")
+	s.buf.Write(b)
+	s.buf.WriteString("\n\n")
+	return s.writeRaw(s.buf.Bytes())
+}
+
+func (s *eventStream) writeRaw(b []byte) error {
+	now := time.Now()
+	if now.Sub(s.lastDeadline) >= time.Second {
+		_ = s.control.SetWriteDeadline(now.Add(10 * time.Second))
+		s.lastDeadline = now
+	}
+	if _, err := s.w.Write(b); err != nil {
 		return err
 	}
 	return s.control.Flush()
 }
 
 type tokenOutput struct {
-	tok      *qwenTokenizer
-	thinking bool
-	stopped  bool
-	stops    stopSequences
-	pending  []byte
-	emit     func(string, bool) error
+	tok       *qwenTokenizer
+	thinking  bool
+	stopped   bool
+	stops     stopSequences
+	stopBytes [][]byte
+	pending   []byte
+	emit      func(string, bool) error
 }
 
 func (o *tokenOutput) accept(id int) (bool, error) {
 	if id < 0 || id >= len(o.tok.pieces) {
 		return false, fmt.Errorf("engine generated token %d outside the vocabulary", id)
 	}
-	switch {
-	case o.tok.isControl(id, "<think>") || o.tok.isControl(id, "<|content_thinking|>"):
+	c := &o.tok.controls
+	switch id {
+	case c.think, c.contentThinking:
 		stop, err := o.flush(true)
 		o.thinking = true
 		return stop, err
-	case o.tok.isControl(id, "</think>") || o.tok.isControl(id, "<|content_text|>"):
+	case c.thinkEnd, c.contentText:
 		stop, err := o.flush(true)
 		o.thinking = false
 		return stop, err
-	case id == o.tok.eos || o.tok.isControl(id, "<|im_end|>") || o.tok.isControl(id, "<|end_message|>"):
+	case o.tok.eos, c.imEnd, c.endMessage:
 		return o.flush(true)
-	case o.tok.control[id]:
+	}
+	if o.tok.control[id] {
 		return false, nil
 	}
 	o.pending = append(o.pending, o.tok.pieces[id]...)
@@ -628,19 +706,25 @@ func (o *tokenOutput) flush(final bool) (bool, error) {
 	if o.stopped {
 		return true, nil
 	}
+	if len(o.stops) > 0 && len(o.stopBytes) == 0 {
+		o.stopBytes = make([][]byte, len(o.stops))
+		for i, stop := range o.stops {
+			o.stopBytes[i] = []byte(stop)
+		}
+	}
 	end := len(o.pending)
 	if !o.thinking {
-		for _, stop := range o.stops {
-			if i := bytes.Index(o.pending, []byte(stop)); i >= 0 {
+		for _, stop := range o.stopBytes {
+			if i := bytes.Index(o.pending, stop); i >= 0 {
 				end = min(end, i)
 				o.stopped = true
 			}
 		}
 		if !o.stopped && !final {
 			// Retain any possible stop prefix at the end of the buffer.
-			for _, stop := range o.stops {
+			for _, stop := range o.stopBytes {
 				for n := min(len(stop)-1, len(o.pending)); n > 0; n-- {
-					if bytes.HasSuffix(o.pending, []byte(stop[:n])) {
+					if bytes.HasSuffix(o.pending, stop[:n]) {
 						end = min(end, len(o.pending)-n)
 						break
 					}
@@ -648,22 +732,34 @@ func (o *tokenOutput) flush(final bool) (bool, error) {
 			}
 		}
 	}
-	var out strings.Builder
-	at := 0
-	for at < end {
-		if !final && !o.stopped && !utf8.FullRune(o.pending[at:end]) {
-			break
+	if !final && !o.stopped && end > 0 {
+		for i := end - 1; i >= 0 && i >= end-3; i-- {
+			if utf8.RuneStart(o.pending[i]) {
+				if !utf8.FullRune(o.pending[i:end]) {
+					end = i
+				}
+				break
+			}
 		}
-		r, n := utf8.DecodeRune(o.pending[at:end])
-		out.WriteRune(r)
-		at += n
 	}
-	o.pending = o.pending[at:]
+	var out string
+	if end > 0 {
+		if utf8.Valid(o.pending[:end]) {
+			out = string(o.pending[:end])
+		} else {
+			out = strings.ToValidUTF8(string(o.pending[:end]), "\uFFFD")
+		}
+	}
 	if o.stopped {
 		o.pending = nil
+	} else if end == len(o.pending) {
+		o.pending = o.pending[:0]
+	} else if end > 0 {
+		n := copy(o.pending, o.pending[end:])
+		o.pending = o.pending[:n]
 	}
-	if out.Len() > 0 {
-		return o.stopped, o.emit(out.String(), o.thinking)
+	if out != "" {
+		return o.stopped, o.emit(out, o.thinking)
 	}
 	return o.stopped, nil
 }
